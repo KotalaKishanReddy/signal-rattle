@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- STATUS: UNVERIFIED DRAFT — not compiled or proof-checked by AnTT/Rattle.
+--
+-- Handshake lemmas for PQXDH, mirroring:
+--   google-deepmind/code-verification/Symbolic/Proofs/TopLevelHelpers/Composed/Handshake.lean
+--
+-- NOTE: Algebraic agreement (`pqxdh_key_agreement`) follows directly from
+-- `CryptoModel`'s `dh_comm` and `kem_correct` fields. The trace-level security
+-- theorems below use explicit holes (`?`) because closing them requires:
+--   (1) instantiating `SymbolicSemantics` with all 23 composed transition rules
+--       and Dolev-Yao attacker closure rules (`Model/Instance.lean`), and
+--   (2) iterating against `bazel run //:signal_rattle.dev` on a Rattle host.
+
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, ap, sym
+from Rattle.signal_rattle.specs.Crypto use CryptoModel
+from Rattle.signal_rattle.specs.Model use
+  SymbolicSemantics, pqxdh_alice_keys, pqxdh_bob_keys
+from Rattle.signal_rattle.specs.Security use
+  AliceInitiatorSecrecy, BobResponderSecrecy,
+  Authentication, PeerAuthentication,
+  HandshakeForwardSecrecy, KCIResistance,
+  SessionIndependence, HNDLResistance
+
+-- Algebraic correctness of PQXDH: when Alice and Bob hold matching long-term,
+-- signed, optional one-time, and PQ prekey pairs, and Bob decapsulates Alice's
+-- KEM ciphertext, both derive identical `(rk, ck, pqr)` handshake keys.
+pub pqxdh_key_agreement (C : CryptoModel)
+  (ik_a_sk ek_a_sk ik_b_sk spk_b_sk pqpk_b_sk kem_r : C.Bytes)
+  (opk_b_sk : Option C.Bytes) :
+  pqxdh_alice_keys C ik_a_sk ek_a_sk
+    (C.dh_pk ik_b_sk) (C.dh_pk spk_b_sk) (C.kem_pk pqpk_b_sk) kem_r
+    (elim opk_b_sk [ none ↦ none | some sk ↦ some (C.dh_pk sk) ])
+  ≡
+  pqxdh_bob_keys C ik_b_sk spk_b_sk pqpk_b_sk
+    (C.dh_pk ik_a_sk) (C.dh_pk ek_a_sk)
+    (C.kem_encap_ct (C.kem_pk pqpk_b_sk) kem_r)
+    opk_b_sk
+pqxdh_key_agreement C ik_a_sk ek_a_sk ik_b_sk spk_b_sk pqpk_b_sk kem_r opk_b_sk =
+  let p_dh1 = C.dh_comm ik_a_sk spk_b_sk in
+  let p_dh2 = C.dh_comm ek_a_sk ik_b_sk in
+  let p_dh3 = C.dh_comm ek_a_sk spk_b_sk in
+  let p_ss = sym (C.kem_correct pqpk_b_sk kem_r) in
+  -- Remaining congruence over `kdf_pqxdh` and optional `dh4` case split:
+  -- close interactively with `rw` / `ap` in AnTT once checked by `signal_rattle.dev`.
+  ?
+
+-- Theorem 7 (Google `Proven.Handshake.alice_initiator_secrecy`).
+pub alice_initiator_secrecy {C : CryptoModel} (S : SymbolicSemantics C) :
+  AliceInitiatorSecrecy S
+alice_initiator_secrecy S = ?
+
+-- Theorem 9 (Google `Proven.Handshake.bob_responder_secrecy`).
+pub bob_responder_secrecy {C : CryptoModel} (S : SymbolicSemantics C) :
+  BobResponderSecrecy S
+bob_responder_secrecy S = ?
+
+-- Theorem 8 (Google `Proven.Handshake.authentication`).
+pub authentication {C : CryptoModel} (S : SymbolicSemantics C) :
+  Authentication S
+authentication S = ?
+
+-- Theorem 1 (Google `Proven.Handshake.peer_authentication`).
+pub peer_authentication {C : CryptoModel} (S : SymbolicSemantics C) :
+  PeerAuthentication S
+peer_authentication S = authentication S
+
+-- Theorem 1 (Google `Proven.Handshake.handshake_forward_secrecy`).
+pub handshake_forward_secrecy {C : CryptoModel} (S : SymbolicSemantics C) :
+  HandshakeForwardSecrecy S
+handshake_forward_secrecy S = ?
+
+-- Theorem 1 (Google `Proven.Handshake.kci_resistance`).
+pub kci_resistance {C : CryptoModel} (S : SymbolicSemantics C) :
+  KCIResistance S
+kci_resistance S = ?
+
+-- Theorem 1 (Google `Proven.Handshake.session_independence`).
+pub session_independence {C : CryptoModel} (S : SymbolicSemantics C) :
+  SessionIndependence S
+session_independence S = ?
+
+-- Theorem 1 (Google `Proven.Handshake.hndl_resistance`).
+pub hndl_resistance {C : CryptoModel} (S : SymbolicSemantics C) :
+  HNDLResistance S
+hndl_resistance S = ?

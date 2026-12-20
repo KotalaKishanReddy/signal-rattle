@@ -1,0 +1,28 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- STATUS: UNVERIFIED DRAFT — not compiled or proof-checked by AnTT/Rattle.
+--
+-- Crate specification root (`specs` in Rattle function contracts).
+-- Re-exports the explicit assumption boundary (`Crypto`), the composed
+-- PQXDH + SPQR V1 + Triple Ratchet state machine (`Model`), and the ten
+-- symbolic security properties (`Security`).
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from std.Bool use Bool
+from native.Bool use ltb
+
+pub mod Crypto
+pub mod Model
+pub mod Security
+
+-- Contract helper: strictly advances a monotonic ratchet counter.
+abbrev pub next_counter : ℕ → ℕ
+next_counter n = n + 1
+
+-- Contract helper: checks that a new epoch strictly exceeds the previous epoch.
+abbrev pub is_fresh_epoch : ℕ → ℕ → Bool
+is_fresh_epoch prev next = ltb prev next
+
+-- Contract helper: safe checked counter bound (`n < max`).
+abbrev pub within_limit : ℕ → ℕ → Bool
+within_limit n max = ltb n max

@@ -1,0 +1,275 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- STATUS: UNVERIFIED DRAFT — not compiled or proof-checked by AnTT/Rattle.
+--
+-- The ten symbolic security properties over reachable traces of the composed
+-- PQXDH + SPQR V1 + Triple Ratchet model, mirroring:
+--   google-deepmind/code-verification/Symbolic/Specifications/Security/Queries.lean
+--   google-deepmind/code-verification/Symbolic/Specifications/Security/Model.lean
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from std.Logic use ⊥, ¬
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from Rattle.signal_rattle.specs.Crypto use
+  CryptoModel, HandshakeKeys, Participant, SessionId, same_opk, is_handshake_block
+from Rattle.signal_rattle.specs.Model use
+  PqxdhEvent, TrEvent, ComposedEvent, ExecTrace, SymbolicSemantics,
+  event_logged, event_logged_at, logged_before
+
+-- `AliceDone` or `BobDone` was logged at trace index `i` deriving `keys`.
+abbrev pub handshake_completed_at {C : CryptoModel}
+  (tr : ExecTrace C) (a b : Participant) (ik_a ik_b spk pqpk : C.Bytes)
+  (opk : Option C.Bytes) (keys : HandshakeKeys C.Bytes) (i : ℕ) : Type 0
+handshake_completed_at tr a b ik_a ik_b spk pqpk opk keys i =
+  ((ek : C.Bytes) × (ct : C.Bytes) ×
+    event_logged_at tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done a b ik_a ik_b spk pqpk opk ek ct keys)) i)
+  ⊎
+  ((ek : C.Bytes) × (ct : C.Bytes) ×
+    event_logged_at tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done b a ik_b ik_a spk pqpk opk ek ct keys)) i)
+
+-- Some `AliceDone` or `BobDone` was logged at trace index `j` producing `keys`.
+abbrev pub handshake_keys_at {C : CryptoModel}
+  (tr : ExecTrace C) (j : ℕ) (keys : HandshakeKeys C.Bytes) : Type 0
+handshake_keys_at tr j keys =
+  (a : Participant) × (b : Participant) ×
+  (ik_a : C.Bytes) × (ik_b : C.Bytes) × (spk : C.Bytes) × (pqpk : C.Bytes) ×
+  (opk : Option C.Bytes) ×
+  handshake_completed_at tr a b ik_a ik_b spk pqpk opk keys j
+
+-- Block `k` of `keys` was directly exposed as Triple Ratchet state.
+abbrev pub session_state_exposed {C : CryptoModel}
+  (tr : ExecTrace C) (keys : HandshakeKeys C.Bytes) (k : C.Bytes) : Type 0
+session_state_exposed tr keys k =
+  (s : SessionId) × (j : ℕ) ×
+  event_logged tr (ComposedEvent.handshake_session s j) ×
+  handshake_keys_at tr j keys ×
+  ( ((k ≡ keys.pqr) × (sp : C.Bytes) × (r : ℕ) ×
+      event_logged tr (ComposedEvent.tr_ev (TrEvent.exposed_spqr s sp r)))
+  ⊎ ((k ≡ keys.ck) × (n : ℕ) × (r : ℕ) ×
+      event_logged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_r s keys.ck n r)))
+  ⊎ ((k ≡ keys.ck) × (n : ℕ) × (r : ℕ) ×
+      event_logged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s keys.ck n r)))
+  ⊎ ((k ≡ keys.rk) × (r : ℕ) ×
+      event_logged tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s keys.rk r))) )
+
+-- Every non-exposed block of `keys` is unknown to the adversary.
+abbrev pub handshake_blocks_secret {C : CryptoModel}
+  (S : SymbolicSemantics C) (tr : ExecTrace C) (keys : HandshakeKeys C.Bytes) : Type 0
+handshake_blocks_secret {C} S tr keys =
+  (k : C.Bytes) → is_handshake_block C.Bytes keys k →
+  ¬ (session_state_exposed tr keys k) →
+  ¬ (S.attacker_knows tr k)
+
+-- One-time prekey `opk` was absent or compromised strictly before `i`.
+abbrev pub opk_absent_or_compromised {C : CryptoModel}
+  (tr : ExecTrace C) (b : Participant) (opk : Option C.Bytes) (i : ℕ) : Type 0
+opk_absent_or_compromised tr b opk i =
+  (opk ≡ none) ⊎
+  ((o : C.Bytes) × (opk ≡ some o) ×
+    logged_before tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_opk b o)) i)
+
+-- Post-quantum protection bypassed via PQSPK compromise or broken KEM.
+abbrev pub pq_protection_bypassed {C : CryptoModel}
+  (tr : ExecTrace C) (b : Participant) (pqpk : C.Bytes) : Type 0
+pq_protection_bypassed tr b pqpk =
+  event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk b pqpk)) ⊎
+  event_logged tr (ComposedEvent.pq_ev PqxdhEvent.broken_kem)
+
+-- Compromise excuse for Alice's handshake key at `i` (Bhargavan et al., Theorem 7).
+abbrev pub alice_handshake_was_compromised {C : CryptoModel}
+  (tr : ExecTrace C) (b : Participant) (ik_b spk pqpk : C.Bytes) (i : ℕ) : Type 0
+alice_handshake_was_compromised tr b ik_b spk pqpk i =
+  logged_before tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik b ik_b)) i ⊎
+  (event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik b ik_b)) ×
+   event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk b spk)) ×
+   pq_protection_bypassed tr b pqpk) ⊎
+  logged_before tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh) i ⊎
+  (event_logged tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh) ×
+   pq_protection_bypassed tr b pqpk)
+
+-- Compromise excuse for Bob's handshake key at `i` (Bhargavan et al., Theorem 9).
+abbrev pub bob_handshake_was_compromised {C : CryptoModel}
+  (tr : ExecTrace C) (b a : Participant) (ik_b ik_a spk pqpk : C.Bytes)
+  (opk : Option C.Bytes) (i : ℕ) : Type 0
+bob_handshake_was_compromised tr b a ik_b ik_a spk pqpk opk i =
+  logged_before tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik a ik_a)) i ⊎
+  (event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik b ik_b)) ×
+   event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk b spk)) ×
+   opk_absent_or_compromised tr b opk i ×
+   pq_protection_bypassed tr b pqpk) ⊎
+  (event_logged tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh) ×
+   pq_protection_bypassed tr b pqpk)
+
+-- Compromise excuse for authentication queries.
+abbrev pub handshake_auth_was_compromised {C : CryptoModel}
+  (tr : ExecTrace C) (b a : Participant) (ik_a spk : C.Bytes) (i : ℕ) : Type 0
+handshake_auth_was_compromised tr b a ik_a spk i =
+  logged_before tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik a ik_a)) i ⊎
+  logged_before tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk b spk)) i ⊎
+  logged_before tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh) i
+
+-- Responder agreement witness: Alice actually initiated a matching session before `i`.
+abbrev pub responder_session_agreement {C : CryptoModel}
+  (tr : ExecTrace C) (a : Participant) (spk pqpk : C.Bytes) (opk : Option C.Bytes) (i : ℕ) : Type 0
+responder_session_agreement {C} tr a spk pqpk opk i =
+  (b : Participant) × (ik_a : C.Bytes) × (ik_b : C.Bytes) × (ek : C.Bytes) ×
+  (ct : C.Bytes) × (keys : HandshakeKeys C.Bytes) × (j : ℕ) ×
+  event_logged_at tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done a b ik_a ik_b spk pqpk opk ek ct keys)) j ×
+  (j < i)
+
+-- Premise for handshake forward secrecy (Theorem 1).
+abbrev pub fs_premise {C : CryptoModel}
+  (tr : ExecTrace C) (a b : Participant) (ik_a ik_b spk pqpk : C.Bytes) (i : ℕ) : Type 0
+fs_premise tr a b ik_a ik_b spk pqpk i =
+  ((j : ℕ) → event_logged_at tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik a ik_a)) j → i < j) ×
+  ((j : ℕ) → event_logged_at tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik b ik_b)) j → i < j) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk b spk))) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk b pqpk))) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh)) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev PqxdhEvent.broken_kem))
+
+-- Premise for harvest-now-decrypt-later resistance (Theorem 1).
+abbrev pub hndl_premise {C : CryptoModel}
+  (tr : ExecTrace C) (a b : Participant) (ik_a ik_b spk pqpk : C.Bytes) (i : ℕ) : Type 0
+hndl_premise tr a b ik_a ik_b spk pqpk i =
+  ((j : ℕ) → event_logged_at tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh) j → i < j) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev PqxdhEvent.broken_kem)) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik a ik_a))) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik b ik_b))) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk b spk))) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk b pqpk)))
+
+-- Premise for session independence (Theorem 1).
+abbrev pub si_premise {C : CryptoModel}
+  (tr : ExecTrace C) (a b : Participant) (ik_a ik_b spk pqpk : C.Bytes) (opk : Option C.Bytes) : Type 0
+si_premise {C} tr a b ik_a ik_b spk pqpk opk =
+  ¬ (event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik a ik_a))) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik b ik_b))) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh)) ×
+  ¬ (event_logged tr (ComposedEvent.pq_ev PqxdhEvent.broken_kem)) ×
+  ((s : C.Bytes) → event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk b s)) → ¬ (s ≡ spk)) ×
+  ((q : C.Bytes) → event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk b q)) → ¬ (q ≡ pqpk)) ×
+  ((o : C.Bytes) → event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_opk b o)) → ¬ (same_opk C (some o) opk))
+
+-- 1. Ratchet Forward Secrecy (FSQuery).
+-- Message key used at `(s, e, n)` stays secret if neither that message key nor
+-- an ancestor chain/root state enabling its derivation was exposed before use.
+abbrev pub ForwardSecrecy {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+ForwardSecrecy {C} S =
+  (tr : ExecTrace C) → S.reachable tr →
+  (s : SessionId) → (e n : ℕ) → (mk ct : C.Bytes) → (i : ℕ) →
+  event_logged_at tr (ComposedEvent.tr_ev (TrEvent.msg_sent s e n mk ct)) i →
+  ¬ (event_logged tr (ComposedEvent.tr_ev (TrEvent.exposed_mk s e n mk))) →
+  ¬ (event_logged tr (ComposedEvent.tr_ev (TrEvent.exposed_skipped s e n mk))) →
+  ¬ ((ck : C.Bytes) × (m : ℕ) ×
+      logged_before tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s ck m e)) i) →
+  ¬ ((rk : C.Bytes) ×
+      logged_before tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s rk e)) i) →
+  ¬ (S.attacker_knows tr mk)
+
+-- 2. Ratchet Post-Compromise Security (PCSQuery).
+-- After state compromise at epoch `e_comp`, any message sent in a later epoch
+-- `e > e_comp` whose own epoch keys/DH randomness are uncompromised stays secret.
+abbrev pub PostCompromiseSecurity {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+PostCompromiseSecurity {C} S =
+  (tr : ExecTrace C) → S.reachable tr →
+  (s : SessionId) → (e_comp e n : ℕ) → (mk ct : C.Bytes) →
+  e_comp < e →
+  event_logged tr (ComposedEvent.tr_ev (TrEvent.msg_sent s e n mk ct)) →
+  ¬ (event_logged tr (ComposedEvent.tr_ev (TrEvent.exposed_mk s e n mk))) →
+  ¬ (event_logged tr (ComposedEvent.tr_ev (TrEvent.exposed_skipped s e n mk))) →
+  ¬ ((rk : C.Bytes) × event_logged tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s rk e))) →
+  ¬ (event_logged tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh)) →
+  ¬ (S.attacker_knows tr mk)
+
+-- 3. Alice Initiator Handshake Secrecy (Theorem 7).
+abbrev pub AliceInitiatorSecrecy {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+AliceInitiatorSecrecy {C} S =
+  (tr : ExecTrace C) → S.reachable tr →
+  (a b : Participant) → (ik_a ik_b spk pqpk : C.Bytes) → (opk : Option C.Bytes) →
+  (ek ct : C.Bytes) → (keys : HandshakeKeys C.Bytes) → (i : ℕ) →
+  event_logged_at tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done a b ik_a ik_b spk pqpk opk ek ct keys)) i →
+  (k : C.Bytes) → is_handshake_block C.Bytes keys k →
+  S.attacker_knows tr k →
+  alice_handshake_was_compromised tr b ik_b spk pqpk i ⊎ session_state_exposed tr keys k
+
+-- 4. Bob Responder Handshake Secrecy (Theorem 9).
+abbrev pub BobResponderSecrecy {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+BobResponderSecrecy {C} S =
+  (tr : ExecTrace C) → S.reachable tr →
+  (b a : Participant) → (ik_b ik_a spk pqpk : C.Bytes) → (opk : Option C.Bytes) →
+  (ek ct : C.Bytes) → (keys : HandshakeKeys C.Bytes) → (i : ℕ) →
+  event_logged_at tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done b a ik_b ik_a spk pqpk opk ek ct keys)) i →
+  (k : C.Bytes) → is_handshake_block C.Bytes keys k →
+  S.attacker_knows tr k →
+  bob_handshake_was_compromised tr b a ik_b ik_a spk pqpk opk i ⊎ session_state_exposed tr keys k
+
+-- 5. Authentication (Theorem 8).
+abbrev pub Authentication {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+Authentication {C} S =
+  (tr : ExecTrace C) → S.reachable tr →
+  (b a : Participant) → (ik_b ik_a spk pqpk : C.Bytes) → (opk : Option C.Bytes) →
+  (ek ct : C.Bytes) → (keys : HandshakeKeys C.Bytes) → (i : ℕ) →
+  event_logged_at tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done b a ik_b ik_a spk pqpk opk ek ct keys)) i →
+  ¬ (handshake_auth_was_compromised tr b a ik_a spk i) →
+  responder_session_agreement tr a spk pqpk opk i
+
+-- 6. Peer Authentication (Theorem 1).
+abbrev pub PeerAuthentication {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+PeerAuthentication {C} S = Authentication S
+
+-- 7. Handshake Forward Secrecy (Theorem 1).
+abbrev pub HandshakeForwardSecrecy {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+HandshakeForwardSecrecy {C} S =
+  (tr : ExecTrace C) → S.reachable tr →
+  (a b : Participant) → (ik_a ik_b spk pqpk : C.Bytes) → (opk : Option C.Bytes) →
+  (keys : HandshakeKeys C.Bytes) → (i : ℕ) →
+  handshake_completed_at tr a b ik_a ik_b spk pqpk opk keys i →
+  fs_premise tr a b ik_a ik_b spk pqpk i →
+  handshake_blocks_secret S tr keys
+
+-- 8. Key-Compromise-Impersonation Resistance (Theorem 1).
+abbrev pub KCIResistance {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+KCIResistance {C} S =
+  (tr : ExecTrace C) → S.reachable tr →
+  (b a : Participant) → (ik_b ik_a spk pqpk : C.Bytes) → (opk : Option C.Bytes) →
+  (ek ct : C.Bytes) → (keys : HandshakeKeys C.Bytes) → (i : ℕ) →
+  event_logged_at tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done b a ik_b ik_a spk pqpk opk ek ct keys)) i →
+  event_logged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik b ik_b)) →
+  ¬ (handshake_auth_was_compromised tr b a ik_a spk i) →
+  responder_session_agreement tr a spk pqpk opk i
+
+-- 9. Session Independence (Theorem 1).
+abbrev pub SessionIndependence {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+SessionIndependence {C} S =
+  (tr : ExecTrace C) → S.reachable tr →
+  (a b : Participant) → (ik_a ik_b spk pqpk : C.Bytes) → (opk : Option C.Bytes) →
+  (keys : HandshakeKeys C.Bytes) → (i : ℕ) →
+  handshake_completed_at tr a b ik_a ik_b spk pqpk opk keys i →
+  si_premise tr a b ik_a ik_b spk pqpk opk →
+  handshake_blocks_secret S tr keys
+
+-- 10. Harvest-Now-Decrypt-Later Resistance (Theorem 1).
+abbrev pub HNDLResistance {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+HNDLResistance {C} S =
+  (tr : ExecTrace C) → S.reachable tr →
+  (a b : Participant) → (ik_a ik_b spk pqpk : C.Bytes) → (opk : Option C.Bytes) →
+  (keys : HandshakeKeys C.Bytes) → (i : ℕ) →
+  handshake_completed_at tr a b ik_a ik_b spk pqpk opk keys i →
+  hndl_premise tr a b ik_a ik_b spk pqpk i →
+  handshake_blocks_secret S tr keys
+
+-- Exact conjunction mirroring Google's `AllModelSecurityQueriesHold`.
+abbrev pub AllModelSecurityQueriesHold {C : CryptoModel} (S : SymbolicSemantics C) : Type 0
+AllModelSecurityQueriesHold S =
+  ForwardSecrecy S ×
+  PostCompromiseSecurity S ×
+  AliceInitiatorSecrecy S ×
+  BobResponderSecrecy S ×
+  Authentication S ×
+  PeerAuthentication S ×
+  HandshakeForwardSecrecy S ×
+  KCIResistance S ×
+  SessionIndependence S ×
+  HNDLResistance S

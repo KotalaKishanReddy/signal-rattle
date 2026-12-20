@@ -1,0 +1,6 @@
+{
+  "name": "signal",
+  "mounts": {
+    "std": "../../rattle/antt/lib"
+  }
+}

@@ -1,0 +1,4 @@
+.antt-cache/
+fresh-cache.*/
+bazel-*/
+*.log

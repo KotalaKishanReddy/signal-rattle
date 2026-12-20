@@ -1,0 +1,3 @@
+# Optional convenience flags when building on a host with a pinned Rattle checkout.
+# Replace --override_module path if your checkout is not at ../rattle.
+common --override_module=rattle=../rattle

@@ -1,0 +1,140 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- STATUS: UNVERIFIED DRAFT — not compiled or proof-checked by AnTT/Rattle.
+--
+-- Symbolic protocol model for PQXDH composed with SPQR V1 + Triple Ratchet,
+-- mirroring:
+--   google-deepmind/code-verification/Symbolic/Specifications/Model/
+--     PQXDH.lean, TripleRatchet.lean, Composed.lean, Instance.lean
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Logic use ⊥
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from Rattle.signal_rattle.specs.Crypto use CryptoModel, HandshakeKeys, Participant, SessionId
+
+-- PQXDH handshake and compromise events (mirrors `PQXDHEvent` in Google's `PQXDH.lean`).
+pub data PqxdhEvent (C : CryptoModel) : Type 0 where
+  register_identity : Participant → C.Bytes → PqxdhEvent C
+  register_corrupt_identity : Participant → C.Bytes → PqxdhEvent C
+  gen_signed_prekey : Participant → C.Bytes → PqxdhEvent C
+  gen_pq_prekey : Participant → C.Bytes → PqxdhEvent C
+  gen_one_time_prekey : Participant → C.Bytes → PqxdhEvent C
+  alice_done : (a b : Participant) → (ik_a ik_b spk pqpk : C.Bytes) →
+    (opk : Option C.Bytes) → (ek ct : C.Bytes) → HandshakeKeys C.Bytes → PqxdhEvent C
+  bob_done : (b a : Participant) → (ik_b ik_a spk pqpk : C.Bytes) →
+    (opk : Option C.Bytes) → (ek ct : C.Bytes) → HandshakeKeys C.Bytes → PqxdhEvent C
+  compromised_ik : Participant → C.Bytes → PqxdhEvent C
+  compromised_spk : Participant → C.Bytes → PqxdhEvent C
+  compromised_pqspk : Participant → C.Bytes → PqxdhEvent C
+  compromised_opk : Participant → C.Bytes → PqxdhEvent C
+  broken_dh : PqxdhEvent C
+  broken_kem : PqxdhEvent C
+
+-- Triple Ratchet events (mirrors `TREvent` in Google's `TripleRatchet.lean`).
+pub data TrEvent (C : CryptoModel) : Type 0 where
+  msg_sent : SessionId → (epoch msg_num : ℕ) → (mk ct : C.Bytes) → TrEvent C
+  msg_recv : SessionId → (epoch msg_num : ℕ) → (mk ct : C.Bytes) → TrEvent C
+  msg_recv_skipped : SessionId → (epoch msg_num : ℕ) → (mk ct : C.Bytes) → TrEvent C
+  exposed_rk : SessionId → C.Bytes → ℕ → TrEvent C
+  exposed_ck_s : SessionId → C.Bytes → (msg_num round : ℕ) → TrEvent C
+  exposed_ck_r : SessionId → C.Bytes → (msg_num round : ℕ) → TrEvent C
+  exposed_mk : SessionId → (epoch msg_num : ℕ) → C.Bytes → TrEvent C
+  exposed_skipped : SessionId → (epoch msg_num : ℕ) → C.Bytes → TrEvent C
+  exposed_spqr : SessionId → C.Bytes → ℕ → TrEvent C
+
+-- Composed protocol event (mirrors `ComposedEvent` in Google's `Composed.lean`).
+pub data ComposedEvent (C : CryptoModel) : Type 0 where
+  pq_ev : PqxdhEvent C → ComposedEvent C
+  tr_ev : TrEvent C → ComposedEvent C
+  handshake_session : SessionId → ℕ → ComposedEvent C
+
+-- Whole execution trace: list of composed events ordered by index.
+abbrev pub ExecTrace (C : CryptoModel) : Type 0
+ExecTrace C = List (ComposedEvent C)
+
+-- Concrete Triple Ratchet session state for pure specification transitions
+-- and Rattle implementation refinement (see `src/lib.rt`).
+pub record TrState (C : CryptoModel) : Type 0 where
+  pub rk : C.Bytes
+  pub ck_s : C.Bytes
+  pub ck_r : C.Bytes
+  pub pqr : C.Bytes
+  pub dh_epoch : ℕ
+  pub send_n : ℕ
+  pub recv_n : ℕ
+
+-- Event lookup at index `i` (head = index 0; tail shifts indices).
+pub event_logged_at {C : CryptoModel} : ExecTrace C → ComposedEvent C → ℕ → Type 0
+event_logged_at [] _ _ = ⊥
+event_logged_at (e ∷ _) ev 0 = e ≡ ev
+event_logged_at (_ ∷ es) ev (ℕ.suc i) = event_logged_at es ev i
+
+-- `ev` appears somewhere on trace `tr`.
+abbrev pub event_logged {C : CryptoModel} (tr : ExecTrace C) (ev : ComposedEvent C) : Type 0
+event_logged tr ev = (i : ℕ) × event_logged_at tr ev i
+
+-- `ev` was logged strictly before trace index `i`.
+abbrev pub logged_before {C : CryptoModel} (tr : ExecTrace C) (ev : ComposedEvent C) (i : ℕ) : Type 0
+logged_before tr ev i = (j : ℕ) × event_logged_at tr ev j × (j < i)
+
+-- Abstract adversary knowledge predicate and reachability relation.
+-- A full port of Google's `Model/Instance.lean` instantiates these with
+-- Dolev-Yao closure rules and all 23 composed transition rules (App. B.1).
+pub record SymbolicSemantics (C : CryptoModel) : Type 1 where
+  pub reachable : ExecTrace C → Type 0
+  pub attacker_knows : ExecTrace C → C.Bytes → Type 0
+
+-- Pure PQXDH initiator key schedule (Alice).
+abbrev pub pqxdh_alice_keys (C : CryptoModel)
+  (ik_a_sk ek_a_sk ik_b_pk spk_b_pk pqpk_b_pk kem_r : C.Bytes)
+  (opk_b_pk : Option C.Bytes) : HandshakeKeys C.Bytes
+pqxdh_alice_keys C ik_a_sk ek_a_sk ik_b_pk spk_b_pk pqpk_b_pk kem_r opk_b_pk =
+  let dh1 = C.dh ik_a_sk spk_b_pk in
+  let dh2 = C.dh ek_a_sk ik_b_pk in
+  let dh3 = C.dh ek_a_sk spk_b_pk in
+  let dh4 = elim opk_b_pk [ none ↦ none | some opk_pk ↦ some (C.dh ek_a_sk opk_pk) ] in
+  let ss = C.kem_encap_ss pqpk_b_pk kem_r in
+  C.kdf_pqxdh dh1 dh2 dh3 dh4 ss
+
+-- Pure PQXDH responder key schedule (Bob).
+abbrev pub pqxdh_bob_keys (C : CryptoModel)
+  (ik_b_sk spk_b_sk pqpk_b_sk ik_a_pk ek_a_pk kem_ct : C.Bytes)
+  (opk_b_sk : Option C.Bytes) : HandshakeKeys C.Bytes
+pqxdh_bob_keys C ik_b_sk spk_b_sk pqpk_b_sk ik_a_pk ek_a_pk kem_ct opk_b_sk =
+  let dh1 = C.dh spk_b_sk ik_a_pk in
+  let dh2 = C.dh ik_b_sk ek_a_pk in
+  let dh3 = C.dh spk_b_sk ek_a_pk in
+  let dh4 = elim opk_b_sk [ none ↦ none | some opk_sk ↦ some (C.dh opk_sk ek_a_pk) ] in
+  let ss = C.kem_decap pqpk_b_sk kem_ct in
+  C.kdf_pqxdh dh1 dh2 dh3 dh4 ss
+
+-- Pure symmetric send step (Double/Triple Ratchet).
+abbrev pub kdf_step_send (C : CryptoModel) (st : TrState C) : TrState C × C.Bytes
+kdf_step_send C st =
+  let mk = C.kdf_ck_mk st.ck_s in
+  let next_ck = C.kdf_ck_next st.ck_s in
+  (record st { ck_s = next_ck; send_n = st.send_n + 1 }, mk)
+
+-- Pure symmetric receive step (Double/Triple Ratchet).
+abbrev pub kdf_step_recv (C : CryptoModel) (st : TrState C) : TrState C × C.Bytes
+kdf_step_recv C st =
+  let mk = C.kdf_ck_mk st.ck_r in
+  let next_ck = C.kdf_ck_next st.ck_r in
+  (record st { ck_r = next_ck; recv_n = st.recv_n + 1 }, mk)
+
+-- Pure DH ratchet step: advances `dh_epoch`, updates `rk` and receiving chain `ck_r`,
+-- and resets `recv_n` to 0.
+abbrev pub dh_ratchet_step (C : CryptoModel) (st : TrState C) (dh_out : C.Bytes) : TrState C
+dh_ratchet_step C st dh_out =
+  let pair = C.kdf_rk st.rk dh_out in
+  record st { rk = pair.0; ck_r = pair.1; dh_epoch = st.dh_epoch + 1; recv_n = 0 }
+
+-- Pure SPQR mix step: folds a fresh PQ KEM shared secret into `pqr` and `rk`.
+abbrev pub spqr_mix_step (C : CryptoModel) (st : TrState C) (pq_ss : C.Bytes) : TrState C
+spqr_mix_step C st pq_ss =
+  let next_pqr = C.spqr_mix st.pqr pq_ss in
+  let pair = C.kdf_rk st.rk next_pqr in
+  record st { rk = pair.0; pqr = next_pqr; dh_epoch = st.dh_epoch + 1 }

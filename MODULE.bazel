@@ -1,0 +1,11 @@
+# STATUS: UNVERIFIED DRAFT — not compiled or proof-checked by Rattle/AnTT.
+# Requires a pinned checkout of https://github.com/anthropics/rattle on an
+# x86-64 Linux/AVX2 host with Bazel (~32 GiB RAM, ~10 GiB disk).
+#
+# Update `path` below to point at your local clone of `anthropics/rattle`.
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle",
+)

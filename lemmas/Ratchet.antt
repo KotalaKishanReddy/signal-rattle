@@ -1,0 +1,74 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- STATUS: UNVERIFIED DRAFT — not compiled or proof-checked by AnTT/Rattle.
+--
+-- Ratchet lemmas for Triple Ratchet / SPQR V1, mirroring:
+--   google-deepmind/code-verification/Symbolic/Proofs/TopLevelHelpers/Composed/FS.lean
+--   google-deepmind/code-verification/Symbolic/Proofs/TopLevelHelpers/Composed/PCS.lean
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from std.Option use some
+from std.Path use ◌≡◌, refl
+from Rattle.signal_rattle.specs.Crypto use CryptoModel
+from Rattle.signal_rattle.specs.Model use
+  TrState, SymbolicSemantics, kdf_step_send, kdf_step_recv, dh_ratchet_step
+from Rattle.signal_rattle.specs.Security use
+  ForwardSecrecy, PostCompromiseSecurity, AllModelSecurityQueriesHold
+from Rattle.signal_rattle.lemmas.Handshake use
+  alice_initiator_secrecy, bob_responder_secrecy,
+  authentication, peer_authentication,
+  handshake_forward_secrecy, kci_resistance,
+  session_independence, hndl_resistance
+
+-- Symmetric send step strictly advances `send_n` by 1.
+pub send_counter_inc (C : CryptoModel) (st : TrState C) :
+  (kdf_step_send C st).0.send_n ≡ st.send_n + 1
+send_counter_inc C st = refl
+
+-- Symmetric receive step strictly advances `recv_n` by 1.
+pub recv_counter_inc (C : CryptoModel) (st : TrState C) :
+  (kdf_step_recv C st).0.recv_n ≡ st.recv_n + 1
+recv_counter_inc C st = refl
+
+-- DH ratchet step strictly advances `dh_epoch` by 1 and resets `recv_n` to 0.
+pub dh_ratchet_epoch_inc (C : CryptoModel) (st : TrState C) (dh_out : C.Bytes) :
+  (dh_ratchet_step C st dh_out).dh_epoch ≡ st.dh_epoch + 1
+dh_ratchet_epoch_inc C st dh_out = refl
+
+pub dh_ratchet_resets_recv (C : CryptoModel) (st : TrState C) (dh_out : C.Bytes) :
+  (dh_ratchet_step C st dh_out).recv_n ≡ 0
+dh_ratchet_resets_recv C st dh_out = refl
+
+-- Message key agreement: decrypting a ciphertext encrypted under the same
+-- message key and associated data recovers the exact plaintext.
+pub aead_decrypt_encrypt (C : CryptoModel) (k ad pt : C.Bytes) :
+  C.aead_dec k ad (C.aead_enc k ad pt) ≡ some pt
+aead_decrypt_encrypt C k ad pt = C.aead_roundtrip k ad pt
+
+-- Ratchet forward secrecy (Google `Proven.ForwardSecrecy.forward_secrecy`).
+-- Open hole pending full 23-transition Dolev-Yao trace induction in AnTT.
+pub forward_secrecy {C : CryptoModel} (S : SymbolicSemantics C) :
+  ForwardSecrecy S
+forward_secrecy S = ?
+
+-- Ratchet post-compromise security (Google `Proven.PostCompromiseSecurity.post_compromise_security`).
+-- Open hole pending full 23-transition Dolev-Yao trace induction in AnTT.
+pub post_compromise_security {C : CryptoModel} (S : SymbolicSemantics C) :
+  PostCompromiseSecurity S
+post_compromise_security S = ?
+
+-- Combined headline theorem mirroring Google's `AllModelSecurityQueriesHold`.
+pub all_model_security_queries_hold {C : CryptoModel} (S : SymbolicSemantics C) :
+  AllModelSecurityQueriesHold S
+all_model_security_queries_hold S =
+  ( forward_secrecy S
+  , post_compromise_security S
+  , alice_initiator_secrecy S
+  , bob_responder_secrecy S
+  , authentication S
+  , peer_authentication S
+  , handshake_forward_secrecy S
+  , kci_resistance S
+  , session_independence S
+  , hndl_resistance S
+  )

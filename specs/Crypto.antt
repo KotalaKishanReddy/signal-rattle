@@ -1,0 +1,91 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- STATUS: UNVERIFIED DRAFT — not compiled or proof-checked by AnTT/Rattle.
+-- Requires `bazel run //:signal_rattle.dev` on a Rattle-capable host.
+--
+-- Explicit algebraic & symbolic assumption boundary for the Signal Protocol
+-- (PQXDH + Triple Ratchet / SPQR V1), modeled after:
+--   google-deepmind/code-verification/Symbolic/Specifications/Model/EquationalTheory/
+--
+-- NO hidden axioms are declared here: every assumption is a field of
+-- `CryptoModel` so it appears transparently in every theorem signature
+-- and in TRUSTED_BASE.md.
+
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true
+from std.Logic use ⊤, ⊥
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Symbolic participant identifier (Alice, Bob, or adversary-controlled party).
+abbrev pub Participant : Type 0
+Participant = ℕ
+
+-- Symbolic session identifier linking a PQXDH handshake to a Triple Ratchet session.
+abbrev pub SessionId : Type 0
+SessionId = ℕ
+
+-- Three 32-byte key blocks derived by PQXDH, matching Google's
+-- `DY.Libsignal.PQXDH.HandshakeKeys` (`rk`, `ck`, `pqr`).
+pub record HandshakeKeys (Bytes : Type 0) : Type 0 where
+  pub rk  : Bytes
+  pub ck  : Bytes
+  pub pqr : Bytes
+
+-- Explicit cryptographic primitives and equational laws assumed by the
+-- symbolic model. Compare with Google's `EquationalTheory/{X25519,Kem,SymEnc,Trunc}.lean`.
+pub record CryptoModel : Type 1 where
+  pub Bytes : Type 0
+
+  -- X25519 Diffie-Hellman with normalization (mirrors `EquationalTheory/X25519.lean`).
+  pub dh_pk : Bytes → Bytes
+  pub dh : Bytes → Bytes → Bytes
+  pub normalize_x25519 : Bytes → Bytes
+  pub is_low_order : Bytes → Bool
+  pub dh_comm : (a b : Bytes) → dh a (dh_pk b) ≡ dh b (dh_pk a)
+  pub dh_pk_norm : (sk : Bytes) → normalize_x25519 (dh_pk sk) ≡ dh_pk sk
+
+  -- Kyber-1024 / ML-KEM-1024 (mirrors `EquationalTheory/Kem.lean`).
+  pub kem_pk : Bytes → Bytes
+  pub kem_encap_ct : Bytes → Bytes → Bytes
+  pub kem_encap_ss : Bytes → Bytes → Bytes
+  pub kem_decap : Bytes → Bytes → Bytes
+  pub kem_correct : (sk r : Bytes) →
+    kem_decap sk (kem_encap_ct (kem_pk sk) r) ≡ kem_encap_ss (kem_pk sk) r
+
+  -- XEdDSA / Ed25519 signatures over prekeys.
+  pub sign_pk : Bytes → Bytes
+  pub sign : Bytes → Bytes → Bytes
+  pub verify : Bytes → Bytes → Bytes → Bool
+  pub sign_verify : (sk msg : Bytes) → verify (sign_pk sk) msg (sign sk msg) ≡ true
+
+  -- PQXDH KDF: maps (dh1, dh2, dh3, optional dh4, kem_ss) to (rk, ck, pqr).
+  pub kdf_pqxdh : Bytes → Bytes → Bytes → Option Bytes → Bytes → HandshakeKeys Bytes
+
+  -- Triple Ratchet / Double Ratchet symmetric KDF chains.
+  pub kdf_rk : Bytes → Bytes → Bytes × Bytes
+  pub kdf_ck_next : Bytes → Bytes
+  pub kdf_ck_mk : Bytes → Bytes
+
+  -- SPQR V1 mix step (abstract sparse post-quantum ratchet state update).
+  pub spqr_mix : Bytes → Bytes → Bytes
+
+  -- AEAD (AES-256-CBC + truncated HMAC, mirrors `SymEnc.lean` + `Trunc.lean`).
+  pub aead_enc : Bytes → Bytes → Bytes → Bytes
+  pub aead_dec : Bytes → Bytes → Bytes → Option Bytes
+  pub aead_roundtrip : (k ad pt : Bytes) → aead_dec k ad (aead_enc k ad pt) ≡ some pt
+
+-- Equality of X25519 public keys up to `normalize_x25519` (mirrors `SameDHKey`).
+abbrev pub same_dh_key (C : CryptoModel) : C.Bytes → C.Bytes → Type 0
+same_dh_key C pk pk' = C.normalize_x25519 pk ≡ C.normalize_x25519 pk'
+
+-- Equality of optional one-time prekeys up to `normalize_x25519` (mirrors `SameOPK`).
+abbrev pub same_opk (C : CryptoModel) : Option C.Bytes → Option C.Bytes → Type 0
+same_opk C none none = ⊤
+same_opk C (some a) (some b) = same_dh_key C a b
+same_opk C _ _ = ⊥
+
+-- `k` is one of the three handshake blocks (`rk`, `ck`, `pqr`) of `keys`
+-- (mirrors `IsHandshakeBlock` in Google's `Queries.lean`).
+abbrev pub is_handshake_block (B : Type 0) : HandshakeKeys B → B → Type 0
+is_handshake_block B keys k = (k ≡ keys.rk) ⊎ (k ≡ keys.ck) ⊎ (k ≡ keys.pqr)

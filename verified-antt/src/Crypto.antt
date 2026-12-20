@@ -1,0 +1,254 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Dolev-Yao canonical-DH term algebra for PQXDH + SPQR V1 + Triple Ratchet.
+-- Modeled after:
+--   google-deepmind/code-verification/Symbolic/Specifications/Model/EquationalTheory/
+--
+-- Zero axioms: DH commutativity holds constructively via `min_comm` / `max_comm`,
+-- while every cryptographic constructor remains strictly injective & disjoint.
+
+from std.Bool use Bool, true, false
+from std.Logic use ◌⊎◌
+from std.Nat use ℕ, zero, suc, min, max, min_comm, max_comm
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, ap
+
+-- Distinct symbolic identifiers for participants, sessions, and private scalars.
+abbrev pub Participant : Type 0
+Participant = ℕ
+
+abbrev pub SessionId : Type 0
+SessionId = ℕ
+
+abbrev pub KeyId : Type 0
+KeyId = ℕ
+
+-- Free Dolev-Yao term algebra with canonical unordered DH shared secrets.
+-- Optional fourth DH input (OPK) is encoded with `no_opk` / `some_opk`.
+pub data Term : Type 0 where
+  pub_const : ℕ → Term
+  secret : KeyId → Term
+  dh_pk : KeyId → Term
+  dh_sec : KeyId → KeyId → Term
+  no_opk : Term
+  some_opk : Term → Term
+  kem_pk : KeyId → Term
+  kem_ct : KeyId → KeyId → Term
+  kem_ss : KeyId → KeyId → Term
+  sig_pk : KeyId → Term
+  sig : KeyId → Term → Term
+  kdf_pqxdh_rk : Term → Term → Term → Term → Term → Term
+  kdf_pqxdh_ck : Term → Term → Term → Term → Term → Term
+  kdf_pqxdh_pqr : Term → Term → Term → Term → Term → Term
+  kdf_rk_r : Term → Term → Term
+  kdf_rk_c : Term → Term → Term
+  kdf_ck_next : Term → Term
+  kdf_ck_mk : Term → Term
+  spqr_mix : Term → Term → Term
+  aead_enc : Term → Term → Term
+
+-- Canonical Diffie-Hellman shared secret of scalars `a` and `b`.
+abbrev pub dh_pair : KeyId → KeyId → Term
+dh_pair a b = dh_sec (min a b) (max a b)
+
+-- Optional fourth DH term when a one-time prekey (OPK) is present.
+abbrev pub dh_opt : KeyId → Option KeyId → Term
+dh_opt ek none = no_opk
+dh_opt ek (some opk) = some_opk (dh_pair ek opk)
+
+abbrev pub dh_opt_rev : Option KeyId → KeyId → Term
+dh_opt_rev none ek = no_opk
+dh_opt_rev (some opk) ek = some_opk (dh_pair opk ek)
+
+-- Exact constructive proof of Diffie-Hellman commutativity (no axiom!).
+pub dh_comm : (a b : KeyId) → dh_pair a b ≡ dh_pair b a
+dh_comm a b = λ i. dh_sec (min_comm a b i) (max_comm a b i)
+
+pub dh_opt_comm : (ek : KeyId) (opk : Option KeyId) → dh_opt ek opk ≡ dh_opt_rev opk ek
+dh_opt_comm ek none = refl
+dh_opt_comm ek (some o) = ap some_opk (dh_comm ek o)
+
+-- Equality of natural numbers as a boolean (for concrete KEM/AEAD checks).
+unfoldable pub nat_beq : ℕ → ℕ → Bool
+nat_beq zero zero = true
+nat_beq (suc a) (suc b) = nat_beq a b
+nat_beq _ _ = false
+
+pub nat_beq_refl : (n : ℕ) → nat_beq n n ≡ true
+unfolding nat_beq
+nat_beq_refl zero = refl
+nat_beq_refl (suc n) = nat_beq_refl n
+
+-- ML-KEM-1024 / Kyber-1024 encapsulation and decapsulation.
+abbrev pub kem_encap_ct : KeyId → KeyId → Term
+kem_encap_ct sk r = kem_ct sk r
+
+abbrev pub kem_encap_ss : KeyId → KeyId → Term
+kem_encap_ss sk r = kem_ss sk r
+
+abbrev pub kem_decap : KeyId → Term → Option Term
+kem_decap sk (kem_ct pk_sk r) =
+  elim (nat_beq sk pk_sk) [ true ↦ some (kem_ss sk r) | false ↦ none ]
+kem_decap _ _ = none
+
+pub kem_correct : (sk r : KeyId) → kem_decap sk (kem_encap_ct sk r) ≡ some (kem_encap_ss sk r)
+kem_correct sk r =
+  ap (λ b. elim b [ true ↦ some (kem_ss sk r) | false ↦ none ]) (nat_beq_refl sk)
+
+-- XEdDSA / Ed25519 signature verification model.
+abbrev pub verify_sig : KeyId → Term → Term → Bool
+verify_sig pk_sk msg (sig s m) = nat_beq pk_sk s
+verify_sig _ _ _ = false
+
+pub sign_verify_correct : (sk : KeyId) (msg : Term) → verify_sig sk msg (sig sk msg) ≡ true
+sign_verify_correct sk msg = nat_beq_refl sk
+
+-- Boolean conjunction for `term_eq_b`.
+abbrev pub band : Bool → Bool → Bool
+band true c = c
+band false _ = false
+
+abbrev pub band_true : {b c : Bool} → b ≡ true → c ≡ true → band b c ≡ true
+band_true {b = true} {c = true} _ _ = refl
+band_true {b = true} {c = false} _ hc = hc
+band_true {b = false} {c = _} hb _ = hb
+
+-- Exact equality check on `Term` for AEAD decryption (decidable, constructive).
+pub term_eq_b : Term → Term → Bool
+term_eq_b (pub_const a) (pub_const b) = nat_beq a b
+term_eq_b (secret a) (secret b) = nat_beq a b
+term_eq_b (dh_pk a) (dh_pk b) = nat_beq a b
+term_eq_b (dh_sec a₁ a₂) (dh_sec b₁ b₂) = band (nat_beq a₁ b₁) (nat_beq a₂ b₂)
+term_eq_b no_opk no_opk = true
+term_eq_b (some_opk a) (some_opk b) = term_eq_b a b
+term_eq_b (kem_pk a) (kem_pk b) = nat_beq a b
+term_eq_b (kem_ct a₁ a₂) (kem_ct b₁ b₂) = band (nat_beq a₁ b₁) (nat_beq a₂ b₂)
+term_eq_b (kem_ss a₁ a₂) (kem_ss b₁ b₂) = band (nat_beq a₁ b₁) (nat_beq a₂ b₂)
+term_eq_b (sig_pk a) (sig_pk b) = nat_beq a b
+term_eq_b (sig a m₁) (sig b m₂) = band (nat_beq a b) (term_eq_b m₁ m₂)
+term_eq_b (kdf_pqxdh_rk a1 a2 a3 a4 a5) (kdf_pqxdh_rk b1 b2 b3 b4 b5) =
+  band (term_eq_b a1 b1)
+    (band (term_eq_b a2 b2)
+      (band (term_eq_b a3 b3)
+        (band (term_eq_b a4 b4) (term_eq_b a5 b5))))
+term_eq_b (kdf_pqxdh_ck a1 a2 a3 a4 a5) (kdf_pqxdh_ck b1 b2 b3 b4 b5) =
+  band (term_eq_b a1 b1)
+    (band (term_eq_b a2 b2)
+      (band (term_eq_b a3 b3)
+        (band (term_eq_b a4 b4) (term_eq_b a5 b5))))
+term_eq_b (kdf_pqxdh_pqr a1 a2 a3 a4 a5) (kdf_pqxdh_pqr b1 b2 b3 b4 b5) =
+  band (term_eq_b a1 b1)
+    (band (term_eq_b a2 b2)
+      (band (term_eq_b a3 b3)
+        (band (term_eq_b a4 b4) (term_eq_b a5 b5))))
+term_eq_b (kdf_rk_r r₁ d₁) (kdf_rk_r r₂ d₂) = band (term_eq_b r₁ r₂) (term_eq_b d₁ d₂)
+term_eq_b (kdf_rk_c r₁ d₁) (kdf_rk_c r₂ d₂) = band (term_eq_b r₁ r₂) (term_eq_b d₁ d₂)
+term_eq_b (kdf_ck_next a) (kdf_ck_next b) = term_eq_b a b
+term_eq_b (kdf_ck_mk a) (kdf_ck_mk b) = term_eq_b a b
+term_eq_b (spqr_mix a₁ a₂) (spqr_mix b₁ b₂) = band (term_eq_b a₁ b₁) (term_eq_b a₂ b₂)
+term_eq_b (aead_enc k₁ p₁) (aead_enc k₂ p₂) = band (term_eq_b k₁ k₂) (term_eq_b p₁ p₂)
+term_eq_b _ _ = false
+
+pub term_eq_b_refl : (t : Term) → term_eq_b t t ≡ true
+unfolding term_eq_b
+term_eq_b_refl (pub_const a) = nat_beq_refl a
+term_eq_b_refl (secret a) = nat_beq_refl a
+term_eq_b_refl (dh_pk a) = nat_beq_refl a
+term_eq_b_refl (dh_sec a b) = band_true (nat_beq_refl a) (nat_beq_refl b)
+term_eq_b_refl no_opk = refl
+term_eq_b_refl (some_opk a) = term_eq_b_refl a
+term_eq_b_refl (kem_pk a) = nat_beq_refl a
+term_eq_b_refl (kem_ct a b) = band_true (nat_beq_refl a) (nat_beq_refl b)
+term_eq_b_refl (kem_ss a b) = band_true (nat_beq_refl a) (nat_beq_refl b)
+term_eq_b_refl (sig_pk a) = nat_beq_refl a
+term_eq_b_refl (sig a m) = band_true (nat_beq_refl a) (term_eq_b_refl m)
+term_eq_b_refl (kdf_pqxdh_rk a1 a2 a3 a4 a5) =
+  band_true (term_eq_b_refl a1)
+    (band_true (term_eq_b_refl a2)
+      (band_true (term_eq_b_refl a3)
+        (band_true (term_eq_b_refl a4) (term_eq_b_refl a5))))
+term_eq_b_refl (kdf_pqxdh_ck a1 a2 a3 a4 a5) =
+  band_true (term_eq_b_refl a1)
+    (band_true (term_eq_b_refl a2)
+      (band_true (term_eq_b_refl a3)
+        (band_true (term_eq_b_refl a4) (term_eq_b_refl a5))))
+term_eq_b_refl (kdf_pqxdh_pqr a1 a2 a3 a4 a5) =
+  band_true (term_eq_b_refl a1)
+    (band_true (term_eq_b_refl a2)
+      (band_true (term_eq_b_refl a3)
+        (band_true (term_eq_b_refl a4) (term_eq_b_refl a5))))
+term_eq_b_refl (kdf_rk_r r d) = band_true (term_eq_b_refl r) (term_eq_b_refl d)
+term_eq_b_refl (kdf_rk_c r d) = band_true (term_eq_b_refl r) (term_eq_b_refl d)
+term_eq_b_refl (kdf_ck_next a) = term_eq_b_refl a
+term_eq_b_refl (kdf_ck_mk a) = term_eq_b_refl a
+term_eq_b_refl (spqr_mix a b) = band_true (term_eq_b_refl a) (term_eq_b_refl b)
+term_eq_b_refl (aead_enc k p) = band_true (term_eq_b_refl k) (term_eq_b_refl p)
+
+-- AEAD decryption: succeeds iff the key matches the encryption key.
+abbrev pub aead_dec : Term → Term → Option Term
+aead_dec k (aead_enc ek pt) =
+  elim (term_eq_b k ek) [ true ↦ some pt | false ↦ none ]
+aead_dec _ _ = none
+
+pub aead_roundtrip : (k pt : Term) → aead_dec k (aead_enc k pt) ≡ some pt
+aead_roundtrip k pt =
+  ap (λ b. elim b [ true ↦ some pt | false ↦ none ]) (term_eq_b_refl k)
+
+-- Three 32-byte key blocks derived by PQXDH (`rk`, `ck`, `pqr`).
+pub record HandshakeKeys : Type 0 where
+  pub rk : Term
+  pub ck : Term
+  pub pqr : Term
+
+-- `k` is one of the three handshake blocks of `keys` (mirrors `IsHandshakeBlock`).
+abbrev pub IsHandshakeBlock : HandshakeKeys → Term → Type 0
+IsHandshakeBlock keys k = (k ≡ keys.rk) ⊎ (k ≡ keys.ck) ⊎ (k ≡ keys.pqr)
+
+-- PQXDH initiator key schedule (Alice).
+abbrev pub pqxdh_alice_keys :
+  (ik_a ek_a ik_b spk_b pqpk_b kem_r : KeyId) → Option KeyId → HandshakeKeys
+pqxdh_alice_keys ik_a ek_a ik_b spk_b pqpk_b kem_r opk_b =
+  let d1 = dh_pair ik_a spk_b in
+  let d2 = dh_pair ek_a ik_b in
+  let d3 = dh_pair ek_a spk_b in
+  let d4 = dh_opt ek_a opk_b in
+  let ss = kem_encap_ss pqpk_b kem_r in
+  record {
+    rk = kdf_pqxdh_rk d1 d2 d3 d4 ss;
+    ck = kdf_pqxdh_ck d1 d2 d3 d4 ss;
+    pqr = kdf_pqxdh_pqr d1 d2 d3 d4 ss;
+  }
+
+-- PQXDH responder key schedule (Bob).
+abbrev pub pqxdh_bob_keys :
+  (ik_b spk_b pqpk_b ik_a ek_a kem_r : KeyId) → Option KeyId → HandshakeKeys
+pqxdh_bob_keys ik_b spk_b pqpk_b ik_a ek_a kem_r opk_b =
+  let d1 = dh_pair spk_b ik_a in
+  let d2 = dh_pair ik_b ek_a in
+  let d3 = dh_pair spk_b ek_a in
+  let d4 = dh_opt_rev opk_b ek_a in
+  let ss = kem_encap_ss pqpk_b kem_r in
+  record {
+    rk = kdf_pqxdh_rk d1 d2 d3 d4 ss;
+    ck = kdf_pqxdh_ck d1 d2 d3 d4 ss;
+    pqr = kdf_pqxdh_pqr d1 d2 d3 d4 ss;
+  }
+
+-- Exact constructive proof that Alice and Bob derive identical PQXDH
+-- handshake keys `(rk, ck, pqr)` with or without a one-time prekey!
+pub pqxdh_key_agreement :
+  (ik_a ek_a ik_b spk_b pqpk_b kem_r : KeyId) (opk_b : Option KeyId) →
+  pqxdh_alice_keys ik_a ek_a ik_b spk_b pqpk_b kem_r opk_b
+  ≡
+  pqxdh_bob_keys ik_b spk_b pqpk_b ik_a ek_a kem_r opk_b
+pqxdh_key_agreement ik_a ek_a ik_b spk_b pqpk_b kem_r opk_b = λ i.
+  let d1 = dh_comm ik_a spk_b i in
+  let d2 = dh_comm ek_a ik_b i in
+  let d3 = dh_comm ek_a spk_b i in
+  let d4 = dh_opt_comm ek_a opk_b i in
+  let ss = kem_encap_ss pqpk_b kem_r in
+  record {
+    rk = kdf_pqxdh_rk d1 d2 d3 d4 ss;
+    ck = kdf_pqxdh_ck d1 d2 d3 d4 ss;
+    pqr = kdf_pqxdh_pqr d1 d2 d3 d4 ss;
+  }

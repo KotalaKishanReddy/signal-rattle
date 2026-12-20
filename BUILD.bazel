@@ -1,0 +1,16 @@
+# STATUS: UNVERIFIED DRAFT — not compiled or proof-checked by Rattle/AnTT.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Note: this crate intentionally declares NO `axioms = [...]`.
+# Every cryptographic assumption is parameterized explicitly via the
+# `CryptoModel` record in `specs/Crypto.antt` (see TRUSTED_BASE.md).
+#
+# On a host with Bazel and a pinned anthropics/rattle checkout:
+#   bazel run //:signal_rattle.dev      # incremental goal feedback
+#   bazel build //:signal_rattle        # full verification build
+rattle_library(
+    name = "signal_rattle",
+    deps = ["@rattle//library/std"],
+)

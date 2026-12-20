@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// STATUS: UNVERIFIED DRAFT — not compiled or proof-checked by Rattle/AnTT.
+//
+// Executable Rattle state-machine layer for Signal's Triple Ratchet counters
+// and abstract cryptographic primitive boundary.
+//
+// Concrete x86-64 cryptography (X25519, ML-KEM-1024, XEdDSA, HKDF, AES-256-CBC,
+// HMAC-SHA256) is intentionally kept behind the `CryptoOps` trait so verified
+// protocol logic stays separated from unaudited primitive implementations.
+
+use core::marker::Model;
+
+/// Monotonic ratchet counters for a single Signal session.
+///
+/// Matches the numeric fields `(dh_epoch, send_n, recv_n)` of `specs.Model.TrState`.
+#[derive(Drop)]
+#[total]
+pub struct SessionCounters {
+    dh_epoch: u64,
+    send_n: u64,
+    recv_n: u64,
+}
+
+impl SessionCounters {
+    /// Creates initial session counters at epoch 0 with empty message indices.
+    #[total]
+    pub fn new() -> SessionCounters
+        ensures { result.dh_epoch ≡ 0 × result.send_n ≡ 0 × result.recv_n ≡ 0 }
+    {
+        SessionCounters {
+            dh_epoch: 0,
+            send_n: 0,
+            recv_n: 0,
+        }
+    }
+
+    /// Advances the sending chain message index without overflowing `u64`.
+    #[total]
+    pub fn next_send(&mut self) -> u64
+        requires { self.now.send_n < 18446744073709551615 }
+        ensures {
+            result ≡ self.now.send_n
+            × self.fin.send_n ≡ specs.next_counter self.now.send_n
+            × self.fin.dh_epoch ≡ self.now.dh_epoch
+            × self.fin.recv_n ≡ self.now.recv_n
+        }
+    {
+        let idx = self.send_n;
+        self.send_n = self.send_n + 1;
+        idx
+    }
+
+    /// Advances the receiving chain message index without overflowing `u64`.
+    #[total]
+    pub fn next_recv(&mut self) -> u64
+        requires { self.now.recv_n < 18446744073709551615 }
+        ensures {
+            result ≡ self.now.recv_n
+            × self.fin.recv_n ≡ specs.next_counter self.now.recv_n
+            × self.fin.dh_epoch ≡ self.now.dh_epoch
+            × self.fin.send_n ≡ self.now.send_n
+        }
+    {
+        let idx = self.recv_n;
+        self.recv_n = self.recv_n + 1;
+        idx
+    }
+
+    /// Advances the DH/SPQR ratchet epoch and resets `recv_n` to 0.
+    ///
+    /// Mirrors `specs.Model.dh_ratchet_step`.
+    #[total]
+    pub fn advance_epoch(&mut self)
+        requires { self.now.dh_epoch < 18446744073709551615 }
+        ensures {
+            self.fin.dh_epoch ≡ specs.next_counter self.now.dh_epoch
+            × self.fin.recv_n ≡ 0
+            × self.fin.send_n ≡ self.now.send_n
+        }
+    {
+        self.dh_epoch = self.dh_epoch + 1;
+        self.recv_n = 0;
+    }
+}
+
+/// Pure epoch-freshness predicate matching `specs.is_fresh_epoch`.
+#[total]
+pub fn checked_epoch_fresh(prev: u64, next: u64) -> bool
+    ensures { result ≡ specs.is_fresh_epoch prev next }
+{
+    prev < next
+}
+
+/// Abstract cryptographic operations interface for Signal's PQXDH + Triple Ratchet.
+///
+/// Implementations supply X25519, ML-KEM-1024, HKDF, and AEAD primitives; proofs
+/// against `CryptoOps` reason strictly via its `ghost` spec hooks.
+pub trait CryptoOps {
+    ghost key_eq: { Self → Self → Type 0 };
+
+    /// Derives the next symmetric chain key and single-use message key from `chain_key`.
+    fn kdf_ck_step(&self, chain_key: u64) -> (u64, u64);
+
+    /// Mixes a fresh DH or PQ KEM shared secret into the root key and chain key.
+    fn kdf_rk_step(&self, root_key: u64, ratchet_secret: u64) -> (u64, u64);
+}
