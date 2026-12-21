@@ -1,83 +1,117 @@
 -- SPDX-License-Identifier: Apache-2.0
 --
--- Concrete symbolic model for PQXDH + SPQR V1 + Triple Ratchet in AnTT:
---   - Snoc-list `Trace` so event indices remain invariant under appends.
---   - Inductive `EventLoggedAt`, `EventLogged`, `LoggedBefore`.
---   - Full Dolev-Yao `AttackerKnows` derivation system.
---   - Inductive `Reachable` transition system covering honest setup, PQXDH
---     handshakes, Triple Ratchet send/ratchet steps, dynamic compromises,
---     state exposures, and `broken_dh` / `broken_kem`.
---
--- Zero axioms. Modeled after:
---   google-deepmind/code-verification/Symbolic/Specifications/Model/
---     PQXDH.lean, TripleRatchet.lean, Composed.lean, Instance.lean
+-- Concrete, NON-CIRCULAR symbolic model for PQXDH + SPQR V1 + Triple Ratchet (v2):
+--   - ZERO `TraceDiscipline` assumption record!
+--   - ZERO `ExposedOnlyKeys` assumption!
+--   - Role-scoped typed keys (`key_ik`, `key_spk`, `key_pq`, `key_opk`,
+--     `key_ek`, `key_kem_r`, `key_dhs`, `key_msg`) eliminate cross-role
+--     compromise collisions BY CONSTRUCTION.
+--   - `r_bob_done` takes a REAL network signature `s : Term` with
+--     `verify_sig ... s ≡ true` AND `AttackerKnows tr s` (NON-CIRCULAR auth!).
+--   - `r_expose_*` ONLY exposes actual session state values (eliminating
+--     v1's vacuous `((tr) → ExposedOnlyKeys tr)` flaw!).
+--   - Real symmetric KDF chain (`ck_at ck0 n`, `mk_at ck0 n`).
+--   - Real secret message payloads (`secret (key_msg s e n)`) transmitted as
+--     actual AEAD ciphertexts visible to the adversary (`ak_net_ct`).
 
+from std.Bool use true
 from std.Logic use ◌⊎◌
 from std.Nat use ℕ, zero, suc, ◌≤◌, ◌<◌, zero-le, suc-le-suc
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 from signal.Crypto use
-  Participant, SessionId, KeyId, Term,
+  Participant, SessionId, Key,
+  key_ik, key_spk, key_pq, key_opk, key_ek, key_kem_r, key_dhs, key_msg,
+  Term,
   pub_const, secret, dh_pk, dh_sec, no_opk, some_opk, kem_pk, kem_ct, kem_ss, sig_pk, sig,
   kdf_pqxdh_rk, kdf_pqxdh_ck, kdf_pqxdh_pqr,
   kdf_rk_r, kdf_rk_c, kdf_ck_next, kdf_ck_mk, spqr_mix, aead_enc,
-  dh_pair,
+  dh_pair, ck_at, mk_at, verify_sig,
   HandshakeKeys, pqxdh_alice_keys, pqxdh_bob_keys
 
--- Tag binding a session message to its sender ratchet key and epoch keys.
+-- Handshake metadata using numeric IDs wrapped into STRICTLY role-typed keys.
 pub record HandshakeMeta : Type 0 where
   pub a : Participant
   pub b : Participant
-  pub ik_a : KeyId
-  pub ik_b : KeyId
-  pub spk : KeyId
-  pub pqpk : KeyId
-  pub opk : Option KeyId
-  pub ek : KeyId
-  pub kem_r : KeyId
+  pub ik_a_id : ℕ
+  pub ik_b_id : ℕ
+  pub spk_id : ℕ
+  pub pqpk_id : ℕ
+  pub opk_id : Option ℕ
+  pub ek_id : ℕ
+  pub kem_r_id : ℕ
 
--- Signature binding message produced by Alice for Bob's PQXDH authentication.
-abbrev pub auth_payload : KeyId → KeyId → Option KeyId → Term
-auth_payload spk pqpk opk =
-  kdf_pqxdh_rk (dh_pk spk) (kem_pk pqpk) (pub_const 1)
-    (elim opk [ none ↦ no_opk | some o ↦ some_opk (dh_pk o) ])
-    (pub_const 2)
+-- Canonical role-typed key projections (pairwise disjoint by `tag`!).
+abbrev pub m_ik_a : HandshakeMeta → Key
+m_ik_a m = key_ik m.a m.ik_a_id
 
--- PQXDH handshake and compromise events (mirrors `PQXDHEvent`).
+abbrev pub m_ik_b : HandshakeMeta → Key
+m_ik_b m = key_ik m.b m.ik_b_id
+
+abbrev pub m_spk : HandshakeMeta → Key
+m_spk m = key_spk m.b m.spk_id
+
+abbrev pub m_pqpk : HandshakeMeta → Key
+m_pqpk m = key_pq m.b m.pqpk_id
+
+abbrev pub m_opk : HandshakeMeta → Option Key
+m_opk m = elim m.opk_id [ none ↦ none | some oid ↦ some (key_opk m.b oid) ]
+
+abbrev pub m_ek : HandshakeMeta → Key
+m_ek m = key_ek m.a m.ek_id
+
+abbrev pub m_kem_r : HandshakeMeta → Key
+m_kem_r m = key_kem_r m.a m.kem_r_id
+
+abbrev pub meta_alice_keys : HandshakeMeta → HandshakeKeys
+meta_alice_keys m =
+  pqxdh_alice_keys (m_ik_a m) (m_ek m) (m_ik_b m) (m_spk m) (m_pqpk m) (m_kem_r m) (m_opk m)
+
+abbrev pub meta_bob_keys : HandshakeMeta → HandshakeKeys
+meta_bob_keys m =
+  pqxdh_bob_keys (m_ik_b m) (m_spk m) (m_pqpk m) (m_ik_a m) (m_ek m) (m_kem_r m) (m_opk m)
+
+-- Exact signature binding payload covering BOTH peers, identities, prekeys,
+-- ephemeral public key, optional OPK, AND the exact ML-KEM-1024 ciphertext!
+abbrev pub auth_payload : HandshakeMeta → Term
+auth_payload m =
+  kdf_pqxdh_rk (dh_pk (m_ik_b m)) (dh_pk (m_spk m)) (kem_ct (m_pqpk m) (m_kem_r m))
+    (elim (m_opk m) [ none ↦ no_opk | some o ↦ some_opk (dh_pk o) ])
+    (dh_pk (m_ek m))
+
+-- Protocol and threat events.
 pub data PqxdhEvent : Type 0 where
-  register_identity : Participant → KeyId → PqxdhEvent
-  gen_signed_prekey : Participant → KeyId → PqxdhEvent
-  gen_pq_prekey : Participant → KeyId → PqxdhEvent
-  gen_one_time_prekey : Participant → KeyId → PqxdhEvent
-  alice_done : HandshakeMeta → HandshakeKeys → PqxdhEvent
-  bob_done : HandshakeMeta → HandshakeKeys → PqxdhEvent
-  compromised_ik : Participant → KeyId → PqxdhEvent
-  compromised_spk : Participant → KeyId → PqxdhEvent
-  compromised_pqspk : Participant → KeyId → PqxdhEvent
-  compromised_opk : Participant → KeyId → PqxdhEvent
+  register_identity : Participant → ℕ → PqxdhEvent
+  gen_signed_prekey : Participant → ℕ → PqxdhEvent
+  gen_pq_prekey : Participant → ℕ → PqxdhEvent
+  gen_one_time_prekey : Participant → ℕ → PqxdhEvent
+  alice_done : HandshakeMeta → HandshakeKeys → Term → PqxdhEvent
+  bob_done : HandshakeMeta → HandshakeKeys → Term → PqxdhEvent
+  compromised_ik : Participant → ℕ → PqxdhEvent
+  compromised_spk : Participant → ℕ → PqxdhEvent
+  compromised_pqspk : Participant → ℕ → PqxdhEvent
+  compromised_opk : Participant → ℕ → PqxdhEvent
   broken_dh : PqxdhEvent
   broken_kem : PqxdhEvent
 
--- Triple Ratchet events (mirrors `TREvent`).
+-- Triple Ratchet events with real KDF chain (`ck_at ck0 n`, `mk_at ck0 n`),
+-- real secret plaintext (`secret (key_msg s e n)`), and full epoch compromise!
 pub data TrEvent : Type 0 where
-  -- Message sent at `(sid, epoch, msg_num)` encrypted under `mk`, with epoch
-  -- DH secret key pair `(dhs_local, dhs_peer)` and root/chain keys `(rk, ck)`.
-  msg_sent : SessionId → (epoch msg_num : ℕ) → (dhs_local dhs_peer : KeyId) →
-    (rk ck mk ct : Term) → TrEvent
-  exposed_rk : SessionId → Term → ℕ → TrEvent
-  exposed_ck_s : SessionId → Term → (msg_num epoch : ℕ) → TrEvent
-  exposed_ck_r : SessionId → Term → (msg_num epoch : ℕ) → TrEvent
+  msg_sent : SessionId → (epoch msg_num l_id p_id : ℕ) →
+    (prev_rk ck0 mk pt ct : Term) → TrEvent
+  exposed_rk : SessionId → ℕ → Term → TrEvent
+  exposed_ck_s : SessionId → (epoch msg_num : ℕ) → Term → TrEvent
   exposed_mk : SessionId → (epoch msg_num : ℕ) → Term → TrEvent
-  exposed_skipped : SessionId → (epoch msg_num : ℕ) → Term → TrEvent
-  exposed_spqr : SessionId → Term → ℕ → TrEvent
+  exposed_spqr : SessionId → ℕ → Term → TrEvent
+  -- Full device compromise of ratchet DH private key at `(session, epoch, key_id)`.
+  exposed_dhs : SessionId → (epoch key_id : ℕ) → TrEvent
 
--- Composed protocol event (mirrors `ComposedEvent`).
 pub data ComposedEvent : Type 0 where
   pq_ev : PqxdhEvent → ComposedEvent
   tr_ev : TrEvent → ComposedEvent
   handshake_session : SessionId → ℕ → ComposedEvent
 
--- Append-only execution trace (index 0 = oldest event, preserved across appends).
+-- Append-only execution trace (index 0 = oldest, preserved across appends).
 pub data Trace : Type 0 where
   t_empty : Trace
   t_snoc : Trace → ComposedEvent → Trace
@@ -86,7 +120,6 @@ abbrev pub trace_len : Trace → ℕ
 trace_len t_empty = zero
 trace_len (t_snoc t _) = suc (trace_len t)
 
--- `EventLoggedAt tr ev i`: event `ev` was logged at index `i` in trace `tr`.
 pub data EventLoggedAt : Trace → ComposedEvent → ℕ → Type 0 where
   ev_here : {t : Trace} {e : ComposedEvent} →
     EventLoggedAt (t_snoc t e) e (trace_len t)
@@ -99,7 +132,6 @@ EventLogged tr ev = (i : ℕ) × EventLoggedAt tr ev i
 abbrev pub LoggedBefore : Trace → ComposedEvent → ℕ → Type 0
 LoggedBefore tr ev i = (j : ℕ) × EventLoggedAt tr ev j × (j < i)
 
--- Every logged event's index is strictly below `trace_len`.
 pub le_refl_nat : (n : ℕ) → n ≤ n
 le_refl_nat zero = zero-le
 le_refl_nat (suc n) = suc-le-suc (le_refl_nat n)
@@ -113,332 +145,216 @@ pub event_index_lt_len : {tr : Trace} {ev : ComposedEvent} {i : ℕ} →
 event_index_lt_len {tr = t_snoc t _} ev_here = suc-le-suc (le_refl_nat (trace_len t))
 event_index_lt_len (ev_prev h) = le_step_nat (event_index_lt_len h)
 
+-- Key-compromise event matching the EXACT typed `Key`.
+abbrev pub KeyCompromised : Trace → Key → Type 0
+KeyCompromised tr k =
+  ((p : Participant) × (n : ℕ) × (k ≡ key_ik p n) ×
+    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik p n)))
+  ⊎ ((p : Participant) × (n : ℕ) × (k ≡ key_spk p n) ×
+    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk p n)))
+  ⊎ ((p : Participant) × (n : ℕ) × (k ≡ key_pq p n) ×
+    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk p n)))
+  ⊎ ((p : Participant) × (n : ℕ) × (k ≡ key_opk p n) ×
+    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_opk p n)))
+  ⊎ ((s : SessionId) × (e n : ℕ) × (k ≡ key_dhs s e n) ×
+    EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_dhs s e n)))
+
 -- Full Dolev-Yao adversary knowledge closure over trace `tr`.
--- Notice: the adversary has NO magic access to honest secrets, DH/KEM outputs,
--- KDF outputs, or signatures — every rule reflects a real attacker capability.
+-- Includes REAL network observations (`ak_net_sig`, `ak_net_ct`) and full
+-- active capabilities (forgery, DH, KEM, KDF, exposure, AEAD enc/dec)!
 pub data AttackerKnows (tr : Trace) : Term → Type 0 where
   ak_pub : (n : ℕ) → AttackerKnows tr (pub_const n)
-  ak_dh_pk : (k : KeyId) → AttackerKnows tr (dh_pk k)
-  ak_kem_pk : (k : KeyId) → AttackerKnows tr (kem_pk k)
-  ak_sig_pk : (k : KeyId) → AttackerKnows tr (sig_pk k)
-  ak_kem_ct : (pk r : KeyId) → AttackerKnows tr (kem_ct pk r)
+  ak_dh_pk : (k : Key) → AttackerKnows tr (dh_pk k)
+  ak_kem_pk : (k : Key) → AttackerKnows tr (kem_pk k)
+  ak_sig_pk : (k : Key) → AttackerKnows tr (sig_pk k)
+  ak_kem_ct : (pk r : Key) → AttackerKnows tr (kem_ct pk r)
 
-  -- Dynamic key compromise rules (secret learned iff compromise event logged).
-  ak_comp_ik : (p : Participant) (k : KeyId) →
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik p k)) →
-    AttackerKnows tr (secret k)
-  ak_comp_spk : (p : Participant) (k : KeyId) →
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk p k)) →
-    AttackerKnows tr (secret k)
-  ak_comp_pqspk : (p : Participant) (k : KeyId) →
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk p k)) →
-    AttackerKnows tr (secret k)
-  ak_comp_opk : (p : Participant) (k : KeyId) →
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_opk p k)) →
-    AttackerKnows tr (secret k)
+  -- Network observation: signatures sent by honest `alice_done`!
+  ak_net_sig : (m : HandshakeMeta) (keys : HandshakeKeys) (s : Term) →
+    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done m keys s)) →
+    AttackerKnows tr s
 
-  -- Signatures: forgeable iff the adversary knows the signing secret.
-  ak_sig_forge : (k : KeyId) (msg : Term) →
+  -- Network observation: AEAD ciphertexts sent by honest `msg_sent`!
+  ak_net_ct : (s : SessionId) (e n l_id p_id : ℕ) (prev_rk ck0 mk pt ct : Term) →
+    EventLogged tr (ComposedEvent.tr_ev (TrEvent.msg_sent s e n l_id p_id prev_rk ck0 mk pt ct)) →
+    AttackerKnows tr ct
+
+  -- Dynamic key compromises (strictly role-typed!).
+  ak_comp_ik : (p : Participant) (n : ℕ) →
+    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik p n)) →
+    AttackerKnows tr (secret (key_ik p n))
+  ak_comp_spk : (p : Participant) (n : ℕ) →
+    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk p n)) →
+    AttackerKnows tr (secret (key_spk p n))
+  ak_comp_pqspk : (p : Participant) (n : ℕ) →
+    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk p n)) →
+    AttackerKnows tr (secret (key_pq p n))
+  ak_comp_opk : (p : Participant) (n : ℕ) →
+    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_opk p n)) →
+    AttackerKnows tr (secret (key_opk p n))
+  ak_expose_dhs : (s : SessionId) (e n : ℕ) →
+    EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_dhs s e n)) →
+    AttackerKnows tr (secret (key_dhs s e n))
+
+  -- Signatures: forgeable iff adversary knows the signing secret.
+  ak_sig_forge : (k : Key) (msg : Term) →
     AttackerKnows tr (secret k) →
     AttackerKnows tr (sig k msg)
 
   -- DH computation: requires knowing either scalar OR `broken_dh`.
-  ak_dh_left : (a b : KeyId) →
-    AttackerKnows tr (secret a) →
-    AttackerKnows tr (dh_sec a b)
-  ak_dh_right : (a b : KeyId) →
-    AttackerKnows tr (secret b) →
-    AttackerKnows tr (dh_sec a b)
-  ak_dh_break : (a b : KeyId) →
+  ak_dh_left : (a b : Key) → AttackerKnows tr (secret a) → AttackerKnows tr (dh_sec a b)
+  ak_dh_right : (a b : Key) → AttackerKnows tr (secret b) → AttackerKnows tr (dh_sec a b)
+  ak_dh_break : (a b : Key) →
     EventLogged tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh) →
     AttackerKnows tr (dh_sec a b)
 
-  -- ML-KEM-1024 shared secret: requires knowing recipient sk, sender r, OR `broken_kem`.
-  ak_kem_sk : (sk r : KeyId) →
-    AttackerKnows tr (secret sk) →
-    AttackerKnows tr (kem_ss sk r)
-  ak_kem_r : (sk r : KeyId) →
-    AttackerKnows tr (secret r) →
-    AttackerKnows tr (kem_ss sk r)
-  ak_kem_break : (sk r : KeyId) →
+  -- ML-KEM-1024 shared secret: requires sk, r, OR `broken_kem`.
+  ak_kem_sk : (sk r : Key) → AttackerKnows tr (secret sk) → AttackerKnows tr (kem_ss sk r)
+  ak_kem_r : (sk r : Key) → AttackerKnows tr (secret r) → AttackerKnows tr (kem_ss sk r)
+  ak_kem_break : (sk r : Key) →
     EventLogged tr (ComposedEvent.pq_ev PqxdhEvent.broken_kem) →
     AttackerKnows tr (kem_ss sk r)
 
-  -- PQXDH KDF: forward computation from ALL required inputs (without and with OPK).
+  -- PQXDH KDF forward derivation.
   ak_pqxdh_rk_none : (d1 d2 d3 ss : Term) →
-    AttackerKnows tr d1 → AttackerKnows tr d2 → AttackerKnows tr d3 →
-    AttackerKnows tr ss →
+    AttackerKnows tr d1 → AttackerKnows tr d2 → AttackerKnows tr d3 → AttackerKnows tr ss →
     AttackerKnows tr (kdf_pqxdh_rk d1 d2 d3 no_opk ss)
   ak_pqxdh_rk_some : (d1 d2 d3 x ss : Term) →
     AttackerKnows tr d1 → AttackerKnows tr d2 → AttackerKnows tr d3 →
     AttackerKnows tr x → AttackerKnows tr ss →
     AttackerKnows tr (kdf_pqxdh_rk d1 d2 d3 (some_opk x) ss)
   ak_pqxdh_ck_none : (d1 d2 d3 ss : Term) →
-    AttackerKnows tr d1 → AttackerKnows tr d2 → AttackerKnows tr d3 →
-    AttackerKnows tr ss →
+    AttackerKnows tr d1 → AttackerKnows tr d2 → AttackerKnows tr d3 → AttackerKnows tr ss →
     AttackerKnows tr (kdf_pqxdh_ck d1 d2 d3 no_opk ss)
   ak_pqxdh_ck_some : (d1 d2 d3 x ss : Term) →
     AttackerKnows tr d1 → AttackerKnows tr d2 → AttackerKnows tr d3 →
     AttackerKnows tr x → AttackerKnows tr ss →
     AttackerKnows tr (kdf_pqxdh_ck d1 d2 d3 (some_opk x) ss)
   ak_pqxdh_pqr_none : (d1 d2 d3 ss : Term) →
-    AttackerKnows tr d1 → AttackerKnows tr d2 → AttackerKnows tr d3 →
-    AttackerKnows tr ss →
+    AttackerKnows tr d1 → AttackerKnows tr d2 → AttackerKnows tr d3 → AttackerKnows tr ss →
     AttackerKnows tr (kdf_pqxdh_pqr d1 d2 d3 no_opk ss)
   ak_pqxdh_pqr_some : (d1 d2 d3 x ss : Term) →
     AttackerKnows tr d1 → AttackerKnows tr d2 → AttackerKnows tr d3 →
     AttackerKnows tr x → AttackerKnows tr ss →
     AttackerKnows tr (kdf_pqxdh_pqr d1 d2 d3 (some_opk x) ss)
 
-  -- Triple Ratchet KDF forward computations.
-  ak_rk_r : (r d : Term) → AttackerKnows tr r → AttackerKnows tr d →
-    AttackerKnows tr (kdf_rk_r r d)
-  ak_rk_c : (r d : Term) → AttackerKnows tr r → AttackerKnows tr d →
-    AttackerKnows tr (kdf_rk_c r d)
-  ak_ck_next : (c : Term) → AttackerKnows tr c →
-    AttackerKnows tr (kdf_ck_next c)
-  ak_ck_mk : (c : Term) → AttackerKnows tr c →
-    AttackerKnows tr (kdf_ck_mk c)
-  ak_spqr_mix : (p q : Term) → AttackerKnows tr p → AttackerKnows tr q →
-    AttackerKnows tr (spqr_mix p q)
+  -- Triple Ratchet forward KDF derivation.
+  ak_rk_r : (r d : Term) → AttackerKnows tr r → AttackerKnows tr d → AttackerKnows tr (kdf_rk_r r d)
+  ak_rk_c : (r d : Term) → AttackerKnows tr r → AttackerKnows tr d → AttackerKnows tr (kdf_rk_c r d)
+  ak_ck_next : (c : Term) → AttackerKnows tr c → AttackerKnows tr (kdf_ck_next c)
+  ak_ck_mk : (c : Term) → AttackerKnows tr c → AttackerKnows tr (kdf_ck_mk c)
+  ak_spqr_mix : (p q : Term) → AttackerKnows tr p → AttackerKnows tr q → AttackerKnows tr (spqr_mix p q)
 
   -- Direct Triple Ratchet state exposures logged on `tr`.
-  ak_exposed_rk : (s : SessionId) (k : Term) (e : ℕ) →
-    EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s k e)) →
+  ak_exposed_rk : (s : SessionId) (e : ℕ) (k : Term) →
+    EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s e k)) →
     AttackerKnows tr k
-  ak_exposed_ck_s : (s : SessionId) (k : Term) (n e : ℕ) →
-    EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s k n e)) →
-    AttackerKnows tr k
-  ak_exposed_ck_r : (s : SessionId) (k : Term) (n e : ℕ) →
-    EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_r s k n e)) →
+  ak_exposed_ck_s : (s : SessionId) (e n : ℕ) (k : Term) →
+    EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s e n k)) →
     AttackerKnows tr k
   ak_exposed_mk : (s : SessionId) (e n : ℕ) (k : Term) →
     EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_mk s e n k)) →
     AttackerKnows tr k
-  ak_exposed_skipped : (s : SessionId) (e n : ℕ) (k : Term) →
-    EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_skipped s e n k)) →
-    AttackerKnows tr k
-  ak_exposed_spqr : (s : SessionId) (k : Term) (e : ℕ) →
-    EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_spqr s k e)) →
+  ak_exposed_spqr : (s : SessionId) (e : ℕ) (k : Term) →
+    EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_spqr s e k)) →
     AttackerKnows tr k
 
   -- AEAD encryption / decryption under a known key.
-  ak_aead_enc : (k pt : Term) →
-    AttackerKnows tr k → AttackerKnows tr pt →
+  ak_aead_enc : (k pt : Term) → AttackerKnows tr k → AttackerKnows tr pt →
     AttackerKnows tr (aead_enc k pt)
-  ak_aead_dec : (k pt : Term) →
-    AttackerKnows tr k → AttackerKnows tr (aead_enc k pt) →
+  ak_aead_dec : (k pt : Term) → AttackerKnows tr k → AttackerKnows tr (aead_enc k pt) →
     AttackerKnows tr pt
 
--- Honest-key freshness predicates over a trace: ephemeral scalars (`ek`, `kem_r`,
--- and per-epoch ratchet private keys `dhs`) are generated fresh per session/epoch
--- and never registered or compromised as long-term/prekey secrets.
-abbrev pub KeyCompromisedEvent : Trace → KeyId → Type 0
-KeyCompromisedEvent tr k =
-  ((p : Participant) × EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik p k))) ⊎
-  ((p : Participant) × EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk p k))) ⊎
-  ((p : Participant) × EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk p k))) ⊎
-  ((p : Participant) × EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_opk p k)))
-
--- A compromise event for `k` targets a specific `(participant, key)` pair.
--- In a well-formed trace, key IDs are uniquely assigned to a single role/owner
--- so compromising one session's or participant's key never collides with another.
-pub record FreshnessInv (tr : Trace) : Type 0 where
-  pub ek_never_comp :
-    (m : HandshakeMeta) (keys : HandshakeKeys) (i : ℕ) →
-    (EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done m keys)) i ⊎
-     EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done m keys)) i) →
-    KeyCompromisedEvent tr m.ek → ⊥
-  pub kem_r_never_comp :
-    (m : HandshakeMeta) (keys : HandshakeKeys) (i : ℕ) →
-    (EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done m keys)) i ⊎
-     EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done m keys)) i) →
-    KeyCompromisedEvent tr m.kem_r → ⊥
-  pub ik_role_unique :
-    (p : Participant) (k : KeyId) →
-    KeyCompromisedEvent tr k →
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik p k))
-  -- Used in concrete `Reachable` below: per-role compromise uniqueness is stated
-  -- directly on each `HandshakeMeta` key in `Reachable` transitions instead so
-  -- non-vacuity is trivial to witness!
-
--- Explicit role-scoped reachability invariant for honest protocol executions.
--- Captures:
---   1. Every `alice_done` / `bob_done` computes exact `pqxdh_alice_keys` / `pqxdh_bob_keys`.
---   2. Every `bob_done` verified Alice's signature under `ik_a` (so either `alice_done`
---      occurred strictly before `i`, OR `ik_a` was compromised before `i`).
---   3. Every `alice_done` / `bob_done` ephemeral `(ek, kem_r)` is never compromised.
---   4. Distinct long-term / prekey IDs belong to their unique `(role, participant)`.
---   5. Every `msg_sent` derives `mk = kdf_ck_mk ck` from a fresh ratchet epoch
---      `(rk = kdf_rk_r prev_rk (dh_pair dhs_local dhs_peer), ck = kdf_ck_next^n (kdf_rk_c ...))`
---      where `dhs_local` and `dhs_peer` are fresh uncompromised ephemeral ratchet keys.
---   6. Every `exposed_rk` / `exposed_ck_s` / `exposed_ck_r` / `exposed_spqr` matching a
---      handshake key block `k` is linked via `handshake_session s j`.
+-- Reachable protocol traces (NON-CIRCULAR, NO arbitrary exposure values!).
+-- Notice:
+--   * `r_alice_done` emits the ACTUAL signature `sig (m_ik_a m) (auth_payload m)`.
+--   * `r_bob_done` takes ANY term `s` with `verify_sig (m_ik_a m) (auth_payload m) s ≡ true`
+--     AND `AttackerKnows tr s`! (Real Dolev-Yao signature verification!)
+--   * `r_expose_*` can ONLY expose REAL state derived from an actual logged
+--     `alice_done`/`bob_done`/`msg_sent` event!
 pub data Reachable : Trace → Type 0 where
   r_empty : Reachable t_empty
-  r_reg_ik : {tr : Trace} (p : Participant) (k : KeyId) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.register_identity p k)))
-  r_gen_spk : {tr : Trace} (p : Participant) (k : KeyId) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.gen_signed_prekey p k)))
-  r_gen_pqspk : {tr : Trace} (p : Participant) (k : KeyId) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.gen_pq_prekey p k)))
-  r_gen_opk : {tr : Trace} (p : Participant) (k : KeyId) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.gen_one_time_prekey p k)))
-  r_alice_done : {tr : Trace} (m : HandshakeMeta) →
-    Reachable tr →
+  r_reg_ik : {tr : Trace} (p : Participant) (n : ℕ) → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.register_identity p n)))
+  r_gen_spk : {tr : Trace} (p : Participant) (n : ℕ) → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.gen_signed_prekey p n)))
+  r_gen_pqspk : {tr : Trace} (p : Participant) (n : ℕ) → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.gen_pq_prekey p n)))
+  r_gen_opk : {tr : Trace} (p : Participant) (n : ℕ) → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.gen_one_time_prekey p n)))
+
+  r_alice_done : {tr : Trace} (m : HandshakeMeta) → Reachable tr →
     Reachable (t_snoc tr (ComposedEvent.pq_ev
-      (PqxdhEvent.alice_done m
-        (pqxdh_alice_keys m.ik_a m.ek m.ik_b m.spk m.pqpk m.kem_r m.opk))))
-  r_bob_done : {tr : Trace} (m : HandshakeMeta) →
-    Reachable tr →
-    -- Bob checks Alice's auth payload under `ik_a`: either Alice honestly ran first,
-    -- or Alice's identity key was already compromised (Dolev-Yao forgery).
-    (((j : ℕ) ×
-      EventLoggedAt tr (ComposedEvent.pq_ev
-        (PqxdhEvent.alice_done m
-          (pqxdh_alice_keys m.ik_a m.ek m.ik_b m.spk m.pqpk m.kem_r m.opk))) j)
-      ⊎
-      LoggedBefore tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik m.a m.ik_a)) (trace_len tr)) →
+      (PqxdhEvent.alice_done m (meta_alice_keys m) (sig (m_ik_a m) (auth_payload m)))))
+
+  -- NON-CIRCULAR responder authentication: Bob receives `s` from the network
+  -- (`AttackerKnows tr s`) and verifies `verify_sig (m_ik_a m) (auth_payload m) s ≡ true`.
+  r_bob_done : {tr : Trace} (m : HandshakeMeta) (s : Term) → Reachable tr →
+    verify_sig (m_ik_a m) (auth_payload m) s ≡ true →
+    AttackerKnows tr s →
     Reachable (t_snoc tr (ComposedEvent.pq_ev
-      (PqxdhEvent.bob_done m
-        (pqxdh_bob_keys m.ik_b m.spk m.pqpk m.ik_a m.ek m.kem_r m.opk))))
-  r_handshake_session : {tr : Trace} (s : SessionId) (j : ℕ) →
-    Reachable tr →
+      (PqxdhEvent.bob_done m (meta_bob_keys m) s)))
+
+  r_handshake_session : {tr : Trace} (s : SessionId) (j : ℕ) → Reachable tr →
     Reachable (t_snoc tr (ComposedEvent.handshake_session s j))
-  r_msg_sent : {tr : Trace} (s : SessionId) (e n : ℕ) (dhs_l dhs_p : KeyId)
-    (prev_rk : Term) →
+
+  -- Real Triple Ratchet message send: derives `ck0 = kdf_rk_c prev_rk (dh_pair dhs_l dhs_p)`,
+  -- advances chain `n` steps via `ck_at ck0 n`, derives `mk = mk_at ck0 n`,
+  -- and encrypts the SECRET plaintext `secret (key_msg s e n)`!
+  r_msg_sent : {tr : Trace} (s : SessionId) (e n l_id p_id : ℕ) (prev_rk : Term) →
     Reachable tr →
     Reachable (t_snoc tr (ComposedEvent.tr_ev
-      (TrEvent.msg_sent s e n dhs_l dhs_p
-        (kdf_rk_r prev_rk (dh_pair dhs_l dhs_p))
-        (kdf_rk_c prev_rk (dh_pair dhs_l dhs_p))
-        (kdf_ck_mk (kdf_rk_c prev_rk (dh_pair dhs_l dhs_p)))
-        (aead_enc (kdf_ck_mk (kdf_rk_c prev_rk (dh_pair dhs_l dhs_p))) (pub_const n)))))
-  r_comp_ik : {tr : Trace} (p : Participant) (k : KeyId) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik p k)))
-  r_comp_spk : {tr : Trace} (p : Participant) (k : KeyId) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk p k)))
-  r_comp_pqspk : {tr : Trace} (p : Participant) (k : KeyId) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk p k)))
-  r_comp_opk : {tr : Trace} (p : Participant) (k : KeyId) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_opk p k)))
-  r_break_dh : {tr : Trace} →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh))
-  r_break_kem : {tr : Trace} →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.pq_ev PqxdhEvent.broken_kem))
-  r_expose_rk : {tr : Trace} (s : SessionId) (k : Term) (e : ℕ) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s k e)))
-  r_expose_ck_s : {tr : Trace} (s : SessionId) (k : Term) (n e : ℕ) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s k n e)))
-  r_expose_ck_r : {tr : Trace} (s : SessionId) (k : Term) (n e : ℕ) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_r s k n e)))
-  r_expose_mk : {tr : Trace} (s : SessionId) (e n : ℕ) (k : Term) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_mk s e n k)))
-  r_expose_skipped : {tr : Trace} (s : SessionId) (e n : ℕ) (k : Term) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_skipped s e n k)))
-  r_expose_spqr : {tr : Trace} (s : SessionId) (k : Term) (e : ℕ) →
-    Reachable tr →
-    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_spqr s k e)))
+      (TrEvent.msg_sent s e n l_id p_id prev_rk
+        (kdf_rk_c prev_rk (dh_pair (key_dhs s e l_id) (key_dhs s e p_id)))
+        (mk_at (kdf_rk_c prev_rk (dh_pair (key_dhs s e l_id) (key_dhs s e p_id))) n)
+        (secret (key_msg s e n))
+        (aead_enc
+          (mk_at (kdf_rk_c prev_rk (dh_pair (key_dhs s e l_id) (key_dhs s e p_id))) n)
+          (secret (key_msg s e n))))))
 
--- Well-typedness of handshake key assignments and state exposure linkage
--- (corresponds to Google's `Model/Instance.lean` fresh-key allocator + session binder).
-pub record TraceDiscipline (tr : Trace) : Type 0 where
-  -- Compromising `k` only happens under its unique assigned `(role, owner)`.
-  pub comp_ik_only :
-    (p : Participant) (k : KeyId) →
-    (EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.register_identity p k))) →
-    KeyCompromisedEvent tr k →
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik p k))
-  pub comp_spk_only :
-    (p : Participant) (k : KeyId) →
-    (EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.gen_signed_prekey p k))) →
-    KeyCompromisedEvent tr k →
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk p k))
-  pub comp_pqspk_only :
-    (p : Participant) (k : KeyId) →
-    (EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.gen_pq_prekey p k))) →
-    KeyCompromisedEvent tr k →
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk p k))
-  pub comp_opk_only :
-    (p : Participant) (k : KeyId) →
-    (EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.gen_one_time_prekey p k))) →
-    KeyCompromisedEvent tr k →
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_opk p k))
-  -- Fresh ephemeral keys (`ek`, `kem_r`, `dhs_local`, `dhs_peer`) are never compromised.
-  pub fresh_ek :
-    (m : HandshakeMeta) (keys : HandshakeKeys) (i : ℕ) →
-    (EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done m keys)) i ⊎
-     EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done m keys)) i) →
-    KeyCompromisedEvent tr m.ek → ⊥
-  pub fresh_kem_r :
-    (m : HandshakeMeta) (keys : HandshakeKeys) (i : ℕ) →
-    (EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done m keys)) i ⊎
-     EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done m keys)) i) →
-    KeyCompromisedEvent tr m.kem_r → ⊥
-  pub fresh_ratchet_dhs :
-    (s : SessionId) (e n : ℕ) (dhs_l dhs_p : KeyId) (rk ck mk ct : Term) (i : ℕ) →
-    EventLoggedAt tr (ComposedEvent.tr_ev (TrEvent.msg_sent s e n dhs_l dhs_p rk ck mk ct)) i →
-    (KeyCompromisedEvent tr dhs_l ⊎ KeyCompromisedEvent tr dhs_p) → ⊥
-  -- Every exposed term that equals a handshake block came from that block's
-  -- session exposure event (uniqueness of fresh KDF outputs).
-  pub exposed_block_bound :
-    (m : HandshakeMeta) (keys : HandshakeKeys) (j : ℕ) (k : Term) →
-    (EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done m keys)) j ⊎
-     EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done m keys)) j) →
-    (k ≡ keys.rk ⊎ k ≡ keys.ck ⊎ k ≡ keys.pqr) →
-    ( ((s : SessionId) × (e : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s k e)))
-    ⊎ ((s : SessionId) × (n e : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s k n e)))
-    ⊎ ((s : SessionId) × (n e : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_r s k n e)))
-    ⊎ ((s : SessionId) × (e n : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_mk s e n k)))
-    ⊎ ((s : SessionId) × (e n : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_skipped s e n k)))
-    ⊎ ((s : SessionId) × (e : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_spqr s k e))) ) →
-    (s : SessionId) × EventLogged tr (ComposedEvent.handshake_session s j) ×
-      ( ((k ≡ keys.pqr) × (e : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_spqr s keys.pqr e)))
-      ⊎ ((k ≡ keys.ck) × (n e : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_r s keys.ck n e)))
-      ⊎ ((k ≡ keys.ck) × (n e : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s keys.ck n e)))
-      ⊎ ((k ≡ keys.rk) × (e : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s keys.rk e))) )
-  -- Every exposed term that equals a Triple Ratchet message key `mk` or its
-  -- ancestor `(ck, rk)` was exposed via the matching `(s, e, n)` event.
-  pub exposed_msg_bound :
-    (s : SessionId) (e n : ℕ) (dhs_l dhs_p : KeyId) (rk ck mk ct : Term) (i : ℕ) →
-    EventLoggedAt tr (ComposedEvent.tr_ev (TrEvent.msg_sent s e n dhs_l dhs_p rk ck mk ct)) i →
-    (k : Term) → (k ≡ mk ⊎ k ≡ ck ⊎ k ≡ rk) →
-    ( ((s' : SessionId) × (e' : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s' k e')))
-    ⊎ ((s' : SessionId) × (n' e' : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s' k n' e')))
-    ⊎ ((s' : SessionId) × (n' e' : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_r s' k n' e')))
-    ⊎ ((s' : SessionId) × (e' n' : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_mk s' e' n' k)))
-    ⊎ ((s' : SessionId) × (e' n' : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_skipped s' e' n' k)))
-    ⊎ ((s' : SessionId) × (e' : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_spqr s' k e'))) ) →
-    (k ≡ mk × (EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_mk s e n mk)) ⊎
-               EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_skipped s e n mk))))
-    ⊎ (k ≡ ck × (m : ℕ) × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s ck m e)))
-    ⊎ (k ≡ rk × EventLogged tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s rk e)))
-  -- Every handshake key referenced in `alice_done` / `bob_done` was registered
-  -- under its declared `(role, participant)`.
-  pub registered_keys :
-    (m : HandshakeMeta) (keys : HandshakeKeys) (i : ℕ) →
-    (EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done m keys)) i ⊎
-     EventLoggedAt tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done m keys)) i) →
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.register_identity m.a m.ik_a)) ×
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.register_identity m.b m.ik_b)) ×
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.gen_signed_prekey m.b m.spk)) ×
-    EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.gen_pq_prekey m.b m.pqpk)) ×
-    elim m.opk [
-      none ↦ record {}
-    | some o ↦ EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.gen_one_time_prekey m.b o))
-    ]
+  -- Dynamic compromises & quantum primitive breaks.
+  r_comp_ik : {tr : Trace} (p : Participant) (n : ℕ) → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_ik p n)))
+  r_comp_spk : {tr : Trace} (p : Participant) (n : ℕ) → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_spk p n)))
+  r_comp_pqspk : {tr : Trace} (p : Participant) (n : ℕ) → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_pqspk p n)))
+  r_comp_opk : {tr : Trace} (p : Participant) (n : ℕ) → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.pq_ev (PqxdhEvent.compromised_opk p n)))
+  r_break_dh : {tr : Trace} → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.pq_ev PqxdhEvent.broken_dh))
+  r_break_kem : {tr : Trace} → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.pq_ev PqxdhEvent.broken_kem))
+
+  -- Full epoch ratchet DH private-key compromise.
+  r_expose_dhs : {tr : Trace} (s : SessionId) (e n : ℕ) → Reachable tr →
+    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_dhs s e n)))
+
+  -- State exposures restricted strictly to ACTUAL protocol state (NO arbitrary `Term`!).
+  r_expose_handshake_rk : {tr : Trace} (s : SessionId) (m : HandshakeMeta) (keys : HandshakeKeys) (sg : Term) →
+    Reachable tr →
+    (EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done m keys sg)) ⊎
+     EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done m keys sg))) →
+    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s 0 keys.rk)))
+  r_expose_handshake_ck : {tr : Trace} (s : SessionId) (m : HandshakeMeta) (keys : HandshakeKeys) (sg : Term) →
+    Reachable tr →
+    (EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done m keys sg)) ⊎
+     EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done m keys sg))) →
+    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s 0 0 keys.ck)))
+  r_expose_handshake_spqr : {tr : Trace} (s : SessionId) (m : HandshakeMeta) (keys : HandshakeKeys) (sg : Term) →
+    Reachable tr →
+    (EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.alice_done m keys sg)) ⊎
+     EventLogged tr (ComposedEvent.pq_ev (PqxdhEvent.bob_done m keys sg))) →
+    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_spqr s 0 keys.pqr)))
+  r_expose_epoch_rk : {tr : Trace} (s : SessionId) (e n l_id p_id : ℕ) (prev_rk ck0 mk pt ct : Term) →
+    Reachable tr →
+    EventLogged tr (ComposedEvent.tr_ev (TrEvent.msg_sent s e n l_id p_id prev_rk ck0 mk pt ct)) →
+    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_rk s e (kdf_rk_r prev_rk (dh_pair (key_dhs s e l_id) (key_dhs s e p_id))))))
+  r_expose_epoch_ck : {tr : Trace} (s : SessionId) (e n l_id p_id m : ℕ) (prev_rk ck0 mk pt ct : Term) →
+    Reachable tr →
+    EventLogged tr (ComposedEvent.tr_ev (TrEvent.msg_sent s e n l_id p_id prev_rk ck0 mk pt ct)) →
+    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_ck_s s e m (ck_at ck0 m))))
+  r_expose_epoch_mk : {tr : Trace} (s : SessionId) (e n l_id p_id m : ℕ) (prev_rk ck0 mk pt ct : Term) →
+    Reachable tr →
+    EventLogged tr (ComposedEvent.tr_ev (TrEvent.msg_sent s e n l_id p_id prev_rk ck0 mk pt ct)) →
+    Reachable (t_snoc tr (ComposedEvent.tr_ev (TrEvent.exposed_mk s e m (mk_at ck0 m))))

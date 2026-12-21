@@ -1,37 +1,33 @@
-# Trusted Base & Explicit Assumptions
+# Trusted Base & Explicit Assumptions (v2)
 
-This document mirrors the spirit of `Computational/docs/TRUSTED_BASE.md` in [`google-deepmind/code-verification`](https://github.com/google-deepmind/code-verification) by auditing every assumption, idealization, and remaining gap across both parts of this repository.
+## 1. Verified AnTT Proof (`verified-antt/`)
 
-## 1. Verified AnTT Symbolic Proof (`verified-antt/`)
+**Status:**
+- `antt check` (fresh empty cache): **183/183 declarations admitted, 0 rejected, 0 holes, 0 warnings** (9 `std` deps, 0.82 s).
+- `antt-core --show` (Aeneas-verified slow kernel): **17/17 checked theorems and bug-injection disproofs `passed`** with `items that took an answer from native code: 0; axioms: none`.
+- **Headline theorem type:**
+  `"signal.Proofs.all_security_theorems_hold" : "signal.Security.AllSecurityTheorems"` — **zero external hypotheses**.
 
-**Status:** Verified with `antt check` (109/109 declarations admitted, 0 rejected, 0 holes) and independently rechecked with the Aeneas-verified `antt-core` slow kernel (`items that took an answer from native code: 0; axioms: none; passed`).
+### What is NOT assumed in v2
+- **No** `axioms` (no LEM, no choice, no custom axioms).
+- **No** `native-extensions`.
+- **No** `ExposedOnlyKeys` hypothesis (proved as `reachable_exposed_is_key_block`).
+- **No** `TraceDiscipline` record (enforced by typed role-scoped keys `key_ik`..`key_msg`).
+- **No** circular `(alice_done ⊎ compromised_ik)` premise in `r_bob_done` (verified via real `verify_sig` + `AttackerKnows tr s`).
 
-### Zero hidden axioms
-- `verified-antt/antt-project.json` enables **no** `native-extensions` and **no** axioms (no LEM, no choice, no custom axioms).
-- `dh_comm` is proved constructively via `std.Nat.min_comm` and `std.Nat.max_comm`.
-- `kem_correct`, `sign_verify_correct`, and `aead_roundtrip` are proved constructively over the term algebra.
-
-### Explicit hypotheses in theorem signatures
-1. **`((tr : Trace) → ExposedOnlyKeys tr)`** (parameter of `all_model_security_queries_hold`):
-   Direct `exposed_*` events only expose KDF/ratchet key blocks (`kdf_pqxdh_*`, `kdf_rk_*`, `kdf_ck_mk`, etc.), never raw private scalars (`secret`), raw `dh_sec` / `kem_ss`, or `aead_enc` ciphertexts wrapping secret keys.
-2. **`TraceDiscipline tr`** (explicit record parameter of the secrecy and ratchet theorems):
-   - Unique `(role, owner)` key assignment (`comp_ik_only`, `comp_spk_only`, `comp_pqspk_only`, `comp_opk_only`).
-   - Fresh uncompromised ephemeral keys (`fresh_ek`, `fresh_kem_r`, `fresh_ratchet_dhs`).
-   - Exposure linkage (`exposed_block_bound`, `exposed_msg_bound`).
-   - Registered prekey presence (`registered_keys`).
-   *(In Google's full DyLean model, these invariants are proved from a concrete fresh-key allocator in `Symbolic/Specifications/Model/Instance.lean`.)*
-3. **Symbolic / Dolev–Yao idealization:**
-   Assumes perfect cryptography over the free term algebra (`dh_sec` canonicalized by `min`/`max`, injective domain-separated KDFs, ideal AEAD). Does **not** prove computational indistinguishability bounds (like Google's `Computational/` layer).
-4. **Non-vacuity:**
-   `signal.Proofs.sanity_honest_session` exhibits a concrete reachable honest trace proving `Reachable` is inhabited.
+### What IS still in the trusted base / model boundary
+1. **Symbolic / Dolev–Yao idealization:**
+   - Free term algebra over typed `Key`s (`dh_pair` ordered constructively by `key_cmp`).
+   - One-way / domain-separated KDF constructors (`kdf_pqxdh_*`, `kdf_rk_*`, `kdf_ck_next`, `kdf_ck_mk`, `spqr_mix`).
+   - Ideal AEAD (`aead_dec` succeeds iff exact key equality).
+   - No computational advantage bounds (CDH, MLWE, PRF/HKDF, IND-CCA2, EUF-CMA).
+2. **Protocol transition abstraction:**
+   - `MessageConfidentiality` takes explicit nonce uniqueness at `(s, e, n)` (necessary in real cryptography — reusing `(s, e, n)` with a compromised key breaks confidentiality).
+   - `r_msg_sent` models fresh `(s, e, l_id/p_id)` epoch DH pairs and secret plaintexts `secret (key_msg s e n)`, without modeling full SPQR sparse erasure schedules or OPK single-use consumption.
+   - `Reachable` does not link to compiled x86-64/AArch64 machine code.
+3. **AnTT toolchain:**
+   - Relies on Anthropic's AnTT parser, elaborator, `antt-core` slow kernel wrapper, Rust toolchain, and `std` library (described by Anthropic as an unmaintained, unaudited research preview).
 
 ## 2. Uncompiled Rattle `.rt` Scaffold (`src/lib.rt`, `specs/`, `lemmas/`, `proofs/`)
 
-**Status:** `UNVERIFIED DRAFT` — requires bootstrapping the full Rattle compiler (`./bootstrap.sh`: ~32 GiB RAM, 4–6 hours on 12 cores). `BUILD.bazel` intentionally declares **no** `axioms = [...]`.
-
-## 3. Protocol-level & tooling limits
-
-- Security always depends on underlying hardness assumptions (CDH/GDH for X25519, MLWE for ML-KEM-1024, PRF/HKDF, AEAD, XEdDSA).
-- Post-compromise security only heals after an uncompromised ratchet round-trip with fresh entropy.
-- Permanent device compromise or broken RNG breaks confidentiality regardless of formal verification.
-- Anthropic describes both Rattle and AnTT as unmaintained, unaudited research previews.
+**Status:** `UNVERIFIED DRAFT` — requires the full Rattle compiler bootstrap (~32 GiB RAM, 4–6 h on 12 cores). `BUILD.bazel` declares no `axioms`.

@@ -1,8 +1,9 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Signal Protocol (PQXDH + SPQR V1 + Triple Ratchet) symbolic verification in AnTT.
--- Modeled after google-deepmind/code-verification (Symbolic/).
+-- Signal Protocol (PQXDH + SPQR V1 + Triple Ratchet) symbolic verification in AnTT (v2).
+-- Zero external hypotheses, zero axioms, zero native extensions, plus bug-injection disproofs.
 
 pub mod Crypto
 pub mod Model
 pub mod Security
 pub mod Proofs
+pub mod BugInjection

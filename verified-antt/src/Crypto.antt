@@ -1,74 +1,89 @@
 -- SPDX-License-Identifier: Apache-2.0
 --
--- Dolev-Yao canonical-DH term algebra for PQXDH + SPQR V1 + Triple Ratchet.
--- Modeled after:
---   google-deepmind/code-verification/Symbolic/Specifications/Model/EquationalTheory/
---
--- Zero axioms: DH commutativity holds constructively via `min_comm` / `max_comm`,
--- while every cryptographic constructor remains strictly injective & disjoint.
+-- Dolev-Yao term algebra (v2) with:
+--   - Role-scoped typed keys (`KeyRole` + `Key`), preventing cross-role collisions
+--     by construction (no external `TraceDiscipline` assumption required!).
+--   - Constructive total ordering (`key_cmp`) yielding axiom-free DH commutativity.
+--   - Fixed `verify_sig` that checks BOTH key AND message (`sign_verify_sound`).
+--   - Decidable `term_eq_b` with full `term_eq_b_refl` AND `term_eq_b_sound`.
+--   - Real symmetric KDF chain (`ck_at`, `mk_at`).
 
 from std.Bool use Bool, true, false
-from std.Logic use ◌⊎◌
-from std.Nat use ℕ, zero, suc, min, max, min_comm, max_comm
+from std.Logic use ◌⊎◌, inl, inr
+from std.Nat use ℕ, zero, suc
 from std.Option use Option, none, some
-from std.Path use ◌≡◌, refl, ap
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
 
--- Distinct symbolic identifiers for participants, sessions, and private scalars.
 abbrev pub Participant : Type 0
 Participant = ℕ
 
 abbrev pub SessionId : Type 0
 SessionId = ℕ
 
-abbrev pub KeyId : Type 0
-KeyId = ℕ
+-- Strict ordering result for canonical DH key sorting.
+pub data Cmp : Type 0 where
+  cmp_lt : Cmp
+  cmp_eq : Cmp
+  cmp_gt : Cmp
 
--- Free Dolev-Yao term algebra with canonical unordered DH shared secrets.
--- Optional fourth DH input (OPK) is encoded with `no_opk` / `some_opk`.
-pub data Term : Type 0 where
-  pub_const : ℕ → Term
-  secret : KeyId → Term
-  dh_pk : KeyId → Term
-  dh_sec : KeyId → KeyId → Term
-  no_opk : Term
-  some_opk : Term → Term
-  kem_pk : KeyId → Term
-  kem_ct : KeyId → KeyId → Term
-  kem_ss : KeyId → KeyId → Term
-  sig_pk : KeyId → Term
-  sig : KeyId → Term → Term
-  kdf_pqxdh_rk : Term → Term → Term → Term → Term → Term
-  kdf_pqxdh_ck : Term → Term → Term → Term → Term → Term
-  kdf_pqxdh_pqr : Term → Term → Term → Term → Term → Term
-  kdf_rk_r : Term → Term → Term
-  kdf_rk_c : Term → Term → Term
-  kdf_ck_next : Term → Term
-  kdf_ck_mk : Term → Term
-  spqr_mix : Term → Term → Term
-  aead_enc : Term → Term → Term
+unfoldable pub nat_cmp : ℕ → ℕ → Cmp
+nat_cmp zero zero = cmp_eq
+nat_cmp zero (suc _) = cmp_lt
+nat_cmp (suc _) zero = cmp_gt
+nat_cmp (suc a) (suc b) = nat_cmp a b
 
--- Canonical Diffie-Hellman shared secret of scalars `a` and `b`.
-abbrev pub dh_pair : KeyId → KeyId → Term
-dh_pair a b = dh_sec (min a b) (max a b)
+pub nat_cmp_refl : (n : ℕ) → nat_cmp n n ≡ cmp_eq
+unfolding nat_cmp
+nat_cmp_refl zero = refl
+nat_cmp_refl (suc n) = nat_cmp_refl n
 
--- Optional fourth DH term when a one-time prekey (OPK) is present.
-abbrev pub dh_opt : KeyId → Option KeyId → Term
-dh_opt ek none = no_opk
-dh_opt ek (some opk) = some_opk (dh_pair ek opk)
+pub nat_cmp_eq : (a b : ℕ) → nat_cmp a b ≡ cmp_eq → a ≡ b
+unfolding nat_cmp
+nat_cmp_eq zero zero _ = refl
+nat_cmp_eq zero (suc _) h = elim (subst (λ c. elim c [ cmp_eq ↦ record {} | _ ↦ ⊥ ]) (sym h) (record {})) [ ]
+nat_cmp_eq (suc _) zero h = elim (subst (λ c. elim c [ cmp_eq ↦ record {} | _ ↦ ⊥ ]) (sym h) (record {})) [ ]
+nat_cmp_eq (suc a) (suc b) h = ap suc (nat_cmp_eq a b h)
 
-abbrev pub dh_opt_rev : Option KeyId → KeyId → Term
-dh_opt_rev none ek = no_opk
-dh_opt_rev (some opk) ek = some_opk (dh_pair opk ek)
+unfoldable pub cmp_flip : Cmp → Cmp
+cmp_flip cmp_lt = cmp_gt
+cmp_flip cmp_eq = cmp_eq
+cmp_flip cmp_gt = cmp_lt
 
--- Exact constructive proof of Diffie-Hellman commutativity (no axiom!).
-pub dh_comm : (a b : KeyId) → dh_pair a b ≡ dh_pair b a
-dh_comm a b = λ i. dh_sec (min_comm a b i) (max_comm a b i)
+pub nat_cmp_sym : (a b : ℕ) → nat_cmp b a ≡ cmp_flip (nat_cmp a b)
+unfolding nat_cmp cmp_flip
+nat_cmp_sym zero zero = refl
+nat_cmp_sym zero (suc _) = refl
+nat_cmp_sym (suc _) zero = refl
+nat_cmp_sym (suc a) (suc b) = nat_cmp_sym a b
 
-pub dh_opt_comm : (ek : KeyId) (opk : Option KeyId) → dh_opt ek opk ≡ dh_opt_rev opk ek
-dh_opt_comm ek none = refl
-dh_opt_comm ek (some o) = ap some_opk (dh_comm ek o)
+unfoldable pub cmp_then : Cmp → Cmp → Cmp
+cmp_then cmp_eq c = c
+cmp_then cmp_lt _ = cmp_lt
+cmp_then cmp_gt _ = cmp_gt
 
--- Equality of natural numbers as a boolean (for concrete KEM/AEAD checks).
+pub cmp_then_refl : (c : Cmp) → cmp_then cmp_eq c ≡ c
+unfolding cmp_then
+cmp_then_refl _ = refl
+
+pub cmp_flip_then : (a b : Cmp) → cmp_then (cmp_flip a) (cmp_flip b) ≡ cmp_flip (cmp_then a b)
+unfolding cmp_flip cmp_then
+cmp_flip_then cmp_eq _ = refl
+cmp_flip_then cmp_lt _ = refl
+cmp_flip_then cmp_gt _ = refl
+
+abbrev pub cmp_eq_fst : {a b : Cmp} → cmp_then a b ≡ cmp_eq → a ≡ cmp_eq
+unfolding cmp_then
+cmp_eq_fst {a = cmp_eq} _ = refl
+cmp_eq_fst {a = cmp_lt} h = elim (subst (λ c. elim c [ cmp_eq ↦ record {} | _ ↦ ⊥ ]) (sym h) (record {})) [ ]
+cmp_eq_fst {a = cmp_gt} h = elim (subst (λ c. elim c [ cmp_eq ↦ record {} | _ ↦ ⊥ ]) (sym h) (record {})) [ ]
+
+abbrev pub cmp_eq_snd : {a b : Cmp} → cmp_then a b ≡ cmp_eq → b ≡ cmp_eq
+unfolding cmp_then
+cmp_eq_snd {a = cmp_eq} h = h
+cmp_eq_snd {a = cmp_lt} h = elim (subst (λ c. elim c [ cmp_eq ↦ record {} | _ ↦ ⊥ ]) (sym h) (record {})) [ ]
+cmp_eq_snd {a = cmp_gt} h = elim (subst (λ c. elim c [ cmp_eq ↦ record {} | _ ↦ ⊥ ]) (sym h) (record {})) [ ]
+
+-- Boolean equality on naturals + full soundness.
 unfoldable pub nat_beq : ℕ → ℕ → Bool
 nat_beq zero zero = true
 nat_beq (suc a) (suc b) = nat_beq a b
@@ -79,31 +94,14 @@ unfolding nat_beq
 nat_beq_refl zero = refl
 nat_beq_refl (suc n) = nat_beq_refl n
 
--- ML-KEM-1024 / Kyber-1024 encapsulation and decapsulation.
-abbrev pub kem_encap_ct : KeyId → KeyId → Term
-kem_encap_ct sk r = kem_ct sk r
+pub nat_beq_sound : (a b : ℕ) → nat_beq a b ≡ true → a ≡ b
+unfolding nat_beq
+nat_beq_sound zero zero _ = refl
+nat_beq_sound zero (suc _) h = elim (subst (λ c. elim c [ true ↦ record {} | false ↦ ⊥ ]) (sym h) (record {})) [ ]
+nat_beq_sound (suc _) zero h = elim (subst (λ c. elim c [ true ↦ record {} | false ↦ ⊥ ]) (sym h) (record {})) [ ]
+nat_beq_sound (suc a) (suc b) h = ap suc (nat_beq_sound a b h)
 
-abbrev pub kem_encap_ss : KeyId → KeyId → Term
-kem_encap_ss sk r = kem_ss sk r
-
-abbrev pub kem_decap : KeyId → Term → Option Term
-kem_decap sk (kem_ct pk_sk r) =
-  elim (nat_beq sk pk_sk) [ true ↦ some (kem_ss sk r) | false ↦ none ]
-kem_decap _ _ = none
-
-pub kem_correct : (sk r : KeyId) → kem_decap sk (kem_encap_ct sk r) ≡ some (kem_encap_ss sk r)
-kem_correct sk r =
-  ap (λ b. elim b [ true ↦ some (kem_ss sk r) | false ↦ none ]) (nat_beq_refl sk)
-
--- XEdDSA / Ed25519 signature verification model.
-abbrev pub verify_sig : KeyId → Term → Term → Bool
-verify_sig pk_sk msg (sig s m) = nat_beq pk_sk s
-verify_sig _ _ _ = false
-
-pub sign_verify_correct : (sk : KeyId) (msg : Term) → verify_sig sk msg (sig sk msg) ≡ true
-sign_verify_correct sk msg = nat_beq_refl sk
-
--- Boolean conjunction for `term_eq_b`.
+-- Boolean conjunction + projection soundness.
 abbrev pub band : Bool → Bool → Bool
 band true c = c
 band false _ = false
@@ -113,19 +111,215 @@ band_true {b = true} {c = true} _ _ = refl
 band_true {b = true} {c = false} _ hc = hc
 band_true {b = false} {c = _} hb _ = hb
 
--- Exact equality check on `Term` for AEAD decryption (decidable, constructive).
-pub term_eq_b : Term → Term → Bool
+abbrev pub band_fst : {b c : Bool} → band b c ≡ true → b ≡ true
+band_fst {b = true} _ = refl
+band_fst {b = false} h = h
+
+abbrev pub band_snd : {b c : Bool} → band b c ≡ true → c ≡ true
+band_snd {b = true} h = h
+band_snd {b = false} h = elim (subst (λ x. elim x [ true ↦ record {} | false ↦ ⊥ ]) (sym h) (record {})) [ ]
+
+-- Typed cryptographic key: `(tag, owner, scope, id)`
+-- Tags separate key roles STRICTLY by construction:
+--   0 = identity key (IK)
+--   1 = signed prekey (SPK)
+--   2 = post-quantum signed prekey (PQSPK / ML-KEM-1024)
+--   3 = one-time prekey (OPK)
+--   4 = ephemeral base key (EK)
+--   5 = KEM encapsulation randomness (kem_r)
+--   6 = Triple Ratchet DH key (scope = epoch, owner = session id)
+--   7 = Secret message plaintext (owner = session id, scope = epoch, id = msg_num)
+pub record Key : Type 0 where
+  pub tag : ℕ
+  pub owner : ℕ
+  pub scope : ℕ
+  pub kid : ℕ
+
+-- Canonical role constructors (impossible for any two roles to collide!).
+abbrev pub key_ik : Participant → ℕ → Key
+key_ik p n = record { tag = 0; owner = p; scope = 0; kid = n }
+
+abbrev pub key_spk : Participant → ℕ → Key
+key_spk p n = record { tag = 1; owner = p; scope = 0; kid = n }
+
+abbrev pub key_pq : Participant → ℕ → Key
+key_pq p n = record { tag = 2; owner = p; scope = 0; kid = n }
+
+abbrev pub key_opk : Participant → ℕ → Key
+key_opk p n = record { tag = 3; owner = p; scope = 0; kid = n }
+
+abbrev pub key_ek : Participant → ℕ → Key
+key_ek p n = record { tag = 4; owner = p; scope = 0; kid = n }
+
+abbrev pub key_kem_r : Participant → ℕ → Key
+key_kem_r p n = record { tag = 5; owner = p; scope = 0; kid = n }
+
+abbrev pub key_dhs : SessionId → ℕ → ℕ → Key
+key_dhs s e n = record { tag = 6; owner = s; scope = e; kid = n }
+
+abbrev pub key_msg : SessionId → ℕ → ℕ → Key
+key_msg s e n = record { tag = 7; owner = s; scope = e; kid = n }
+
+-- Strict lexicographic comparator on `Key`.
+abbrev pub key_cmp : Key → Key → Cmp
+key_cmp a b =
+  cmp_then (nat_cmp a.tag b.tag)
+    (cmp_then (nat_cmp a.owner b.owner)
+      (cmp_then (nat_cmp a.scope b.scope) (nat_cmp a.kid b.kid)))
+
+pub key_cmp_sym : (a b : Key) → key_cmp b a ≡ cmp_flip (key_cmp a b)
+key_cmp_sym a b =
+  (λ i. cmp_then (nat_cmp_sym a.tag b.tag i)
+    (cmp_then (nat_cmp_sym a.owner b.owner i)
+      (cmp_then (nat_cmp_sym a.scope b.scope i) (nat_cmp_sym a.kid b.kid i))))
+  ∙ (λ i. cmp_then (cmp_flip (nat_cmp a.tag b.tag))
+      (cmp_then (cmp_flip (nat_cmp a.owner b.owner))
+        (cmp_flip_then (nat_cmp a.scope b.scope) (nat_cmp a.kid b.kid) i)))
+  ∙ (λ i. cmp_then (cmp_flip (nat_cmp a.tag b.tag))
+      (cmp_flip_then (nat_cmp a.owner b.owner)
+        (cmp_then (nat_cmp a.scope b.scope) (nat_cmp a.kid b.kid)) i))
+  ∙ cmp_flip_then (nat_cmp a.tag b.tag)
+      (cmp_then (nat_cmp a.owner b.owner)
+        (cmp_then (nat_cmp a.scope b.scope) (nat_cmp a.kid b.kid)))
+
+pub key_cmp_eq : (a b : Key) → key_cmp a b ≡ cmp_eq → a ≡ b
+key_cmp_eq a b h =
+  let ht = nat_cmp_eq a.tag b.tag (cmp_eq_fst h) in
+  let h1 = cmp_eq_snd h in
+  let ho = nat_cmp_eq a.owner b.owner (cmp_eq_fst h1) in
+  let h2 = cmp_eq_snd h1 in
+  let hs = nat_cmp_eq a.scope b.scope (cmp_eq_fst h2) in
+  let hk = nat_cmp_eq a.kid b.kid (cmp_eq_snd h2) in
+  λ i. record { tag = ht i; owner = ho i; scope = hs i; kid = hk i }
+
+-- Decidable equality on `Key` with refl + soundness.
+abbrev pub key_eq_b : Key → Key → Bool
+key_eq_b a b =
+  band (nat_beq a.tag b.tag)
+    (band (nat_beq a.owner b.owner)
+      (band (nat_beq a.scope b.scope) (nat_beq a.kid b.kid)))
+
+pub key_eq_b_refl : (k : Key) → key_eq_b k k ≡ true
+key_eq_b_refl k =
+  band_true (nat_beq_refl k.tag)
+    (band_true (nat_beq_refl k.owner)
+      (band_true (nat_beq_refl k.scope) (nat_beq_refl k.kid)))
+
+pub key_eq_b_sound : (a b : Key) → key_eq_b a b ≡ true → a ≡ b
+key_eq_b_sound a b h =
+  let ht = nat_beq_sound a.tag b.tag (band_fst h) in
+  let h1 = band_snd h in
+  let ho = nat_beq_sound a.owner b.owner (band_fst h1) in
+  let h2 = band_snd h1 in
+  let hs = nat_beq_sound a.scope b.scope (band_fst h2) in
+  let hk = nat_beq_sound a.kid b.kid (band_snd h2) in
+  λ i. record { tag = ht i; owner = ho i; scope = hs i; kid = hk i }
+
+-- Helper: prove two keys with distinct tags are never equal.
+abbrev pub IsTag : ℕ → Key → Type 0
+IsTag n k = nat_beq n k.tag ≡ true
+
+pub tag_ne : {a b : Key} → nat_beq a.tag b.tag ≡ false → a ≡ b → ⊥
+tag_ne {a} {b} hf eq =
+  let ht : nat_beq a.tag a.tag ≡ false = subst (λ k. nat_beq a.tag k.tag ≡ false) (sym eq) hf in
+  subst (λ x. elim x [ true ↦ record {} | false ↦ ⊥ ]) (sym (nat_beq_refl a.tag) ∙ ht) (record {})
+
+-- Free Dolev-Yao term algebra over typed `Key`s.
+pub data Term : Type 0 where
+  pub_const : ℕ → Term
+  secret : Key → Term
+  dh_pk : Key → Term
+  dh_sec : Key → Key → Term
+  no_opk : Term
+  some_opk : Term → Term
+  kem_pk : Key → Term
+  kem_ct : Key → Key → Term
+  kem_ss : Key → Key → Term
+  sig_pk : Key → Term
+  sig : Key → Term → Term
+  kdf_pqxdh_rk : Term → Term → Term → Term → Term → Term
+  kdf_pqxdh_ck : Term → Term → Term → Term → Term → Term
+  kdf_pqxdh_pqr : Term → Term → Term → Term → Term → Term
+  kdf_rk_r : Term → Term → Term
+  kdf_rk_c : Term → Term → Term
+  kdf_ck_next : Term → Term
+  kdf_ck_mk : Term → Term
+  spqr_mix : Term → Term → Term
+  aead_enc : Term → Term → Term
+
+-- Canonical Diffie-Hellman shared secret using `key_cmp`.
+abbrev pub dh_pair : Key → Key → Term
+dh_pair a b =
+  elim (key_cmp a b) [
+    cmp_lt ↦ dh_sec a b
+  | cmp_eq ↦ dh_sec a b
+  | cmp_gt ↦ dh_sec b a
+  ]
+
+pub dh_pair_cases : (a b : Key) → (dh_pair a b ≡ dh_sec a b) ⊎ (dh_pair a b ≡ dh_sec b a)
+dh_pair_cases a b =
+  elim (key_cmp a b) as (λ c.
+    (elim c [ cmp_lt ↦ dh_sec a b | cmp_eq ↦ dh_sec a b | cmp_gt ↦ dh_sec b a ] ≡ dh_sec a b)
+    ⊎
+    (elim c [ cmp_lt ↦ dh_sec a b | cmp_eq ↦ dh_sec a b | cmp_gt ↦ dh_sec b a ] ≡ dh_sec b a)) [
+    cmp_lt ↦ inl refl
+  | cmp_eq ↦ inl refl
+  | cmp_gt ↦ inr refl
+  ]
+
+-- Exact constructive proof of DH commutativity over typed `Key`s (zero axioms!).
+pub dh_comm : (a b : Key) → dh_pair a b ≡ dh_pair b a
+unfolding cmp_flip
+dh_comm a b =
+  let hsym = key_cmp_sym a b in
+  elim (key_cmp a b) as (λ c.
+    key_cmp a b ≡ c →
+    key_cmp b a ≡ cmp_flip c →
+    elim c [ cmp_lt ↦ dh_sec a b | cmp_eq ↦ dh_sec a b | cmp_gt ↦ dh_sec b a ]
+    ≡
+    elim (key_cmp b a) [ cmp_lt ↦ dh_sec b a | cmp_eq ↦ dh_sec b a | cmp_gt ↦ dh_sec a b ]) [
+    cmp_lt ↦ λ _ h. sym (ap (λ x. elim x [ cmp_lt ↦ dh_sec b a | cmp_eq ↦ dh_sec b a | cmp_gt ↦ dh_sec a b ]) h)
+  | cmp_gt ↦ λ _ h. sym (ap (λ x. elim x [ cmp_lt ↦ dh_sec b a | cmp_eq ↦ dh_sec b a | cmp_gt ↦ dh_sec a b ]) h)
+  | cmp_eq ↦ λ h1 h2.
+      let heq : a ≡ b = key_cmp_eq a b h1 in
+      (λ i. dh_sec (heq i) (sym heq i))
+      ∙ sym (ap (λ x. elim x [ cmp_lt ↦ dh_sec b a | cmp_eq ↦ dh_sec b a | cmp_gt ↦ dh_sec a b ]) h2)
+  ] refl hsym
+
+-- Optional fourth DH term when a one-time prekey (OPK) is present.
+abbrev pub dh_opt : Key → Option Key → Term
+dh_opt ek none = no_opk
+dh_opt ek (some opk) = some_opk (dh_pair ek opk)
+
+abbrev pub dh_opt_rev : Option Key → Key → Term
+dh_opt_rev none ek = no_opk
+dh_opt_rev (some opk) ek = some_opk (dh_pair opk ek)
+
+pub dh_opt_comm : (ek : Key) (opk : Option Key) → dh_opt ek opk ≡ dh_opt_rev opk ek
+dh_opt_comm ek none = refl
+dh_opt_comm ek (some o) = ap some_opk (dh_comm ek o)
+
+-- Real symmetric KDF chain (forward-only ratchet step `ck_n → ck_{n+1}`).
+abbrev pub ck_at : Term → ℕ → Term
+ck_at ck0 zero = ck0
+ck_at ck0 (suc n) = kdf_ck_next (ck_at ck0 n)
+
+abbrev pub mk_at : Term → ℕ → Term
+mk_at ck0 n = kdf_ck_mk (ck_at ck0 n)
+
+-- Exact decidable equality on `Term` with BOTH `refl` AND `sound`.
+unfoldable pub term_eq_b : Term → Term → Bool
 term_eq_b (pub_const a) (pub_const b) = nat_beq a b
-term_eq_b (secret a) (secret b) = nat_beq a b
-term_eq_b (dh_pk a) (dh_pk b) = nat_beq a b
-term_eq_b (dh_sec a₁ a₂) (dh_sec b₁ b₂) = band (nat_beq a₁ b₁) (nat_beq a₂ b₂)
+term_eq_b (secret a) (secret b) = key_eq_b a b
+term_eq_b (dh_pk a) (dh_pk b) = key_eq_b a b
+term_eq_b (dh_sec a₁ a₂) (dh_sec b₁ b₂) = band (key_eq_b a₁ b₁) (key_eq_b a₂ b₂)
 term_eq_b no_opk no_opk = true
 term_eq_b (some_opk a) (some_opk b) = term_eq_b a b
-term_eq_b (kem_pk a) (kem_pk b) = nat_beq a b
-term_eq_b (kem_ct a₁ a₂) (kem_ct b₁ b₂) = band (nat_beq a₁ b₁) (nat_beq a₂ b₂)
-term_eq_b (kem_ss a₁ a₂) (kem_ss b₁ b₂) = band (nat_beq a₁ b₁) (nat_beq a₂ b₂)
-term_eq_b (sig_pk a) (sig_pk b) = nat_beq a b
-term_eq_b (sig a m₁) (sig b m₂) = band (nat_beq a b) (term_eq_b m₁ m₂)
+term_eq_b (kem_pk a) (kem_pk b) = key_eq_b a b
+term_eq_b (kem_ct a₁ a₂) (kem_ct b₁ b₂) = band (key_eq_b a₁ b₁) (key_eq_b a₂ b₂)
+term_eq_b (kem_ss a₁ a₂) (kem_ss b₁ b₂) = band (key_eq_b a₁ b₁) (key_eq_b a₂ b₂)
+term_eq_b (sig_pk a) (sig_pk b) = key_eq_b a b
+term_eq_b (sig a m₁) (sig b m₂) = band (key_eq_b a b) (term_eq_b m₁ m₂)
 term_eq_b (kdf_pqxdh_rk a1 a2 a3 a4 a5) (kdf_pqxdh_rk b1 b2 b3 b4 b5) =
   band (term_eq_b a1 b1)
     (band (term_eq_b a2 b2)
@@ -152,16 +346,16 @@ term_eq_b _ _ = false
 pub term_eq_b_refl : (t : Term) → term_eq_b t t ≡ true
 unfolding term_eq_b
 term_eq_b_refl (pub_const a) = nat_beq_refl a
-term_eq_b_refl (secret a) = nat_beq_refl a
-term_eq_b_refl (dh_pk a) = nat_beq_refl a
-term_eq_b_refl (dh_sec a b) = band_true (nat_beq_refl a) (nat_beq_refl b)
+term_eq_b_refl (secret a) = key_eq_b_refl a
+term_eq_b_refl (dh_pk a) = key_eq_b_refl a
+term_eq_b_refl (dh_sec a b) = band_true (key_eq_b_refl a) (key_eq_b_refl b)
 term_eq_b_refl no_opk = refl
 term_eq_b_refl (some_opk a) = term_eq_b_refl a
-term_eq_b_refl (kem_pk a) = nat_beq_refl a
-term_eq_b_refl (kem_ct a b) = band_true (nat_beq_refl a) (nat_beq_refl b)
-term_eq_b_refl (kem_ss a b) = band_true (nat_beq_refl a) (nat_beq_refl b)
-term_eq_b_refl (sig_pk a) = nat_beq_refl a
-term_eq_b_refl (sig a m) = band_true (nat_beq_refl a) (term_eq_b_refl m)
+term_eq_b_refl (kem_pk a) = key_eq_b_refl a
+term_eq_b_refl (kem_ct a b) = band_true (key_eq_b_refl a) (key_eq_b_refl b)
+term_eq_b_refl (kem_ss a b) = band_true (key_eq_b_refl a) (key_eq_b_refl b)
+term_eq_b_refl (sig_pk a) = key_eq_b_refl a
+term_eq_b_refl (sig a m) = band_true (key_eq_b_refl a) (term_eq_b_refl m)
 term_eq_b_refl (kdf_pqxdh_rk a1 a2 a3 a4 a5) =
   band_true (term_eq_b_refl a1)
     (band_true (term_eq_b_refl a2)
@@ -184,6 +378,118 @@ term_eq_b_refl (kdf_ck_mk a) = term_eq_b_refl a
 term_eq_b_refl (spqr_mix a b) = band_true (term_eq_b_refl a) (term_eq_b_refl b)
 term_eq_b_refl (aead_enc k p) = band_true (term_eq_b_refl k) (term_eq_b_refl p)
 
+abbrev pub false_ne_true : false ≡ true → ⊥
+false_ne_true h = subst (λ x. elim x [ true ↦ record {} | false ↦ ⊥ ]) (sym h) (record {})
+
+pub term_eq_b_sound : (a b : Term) → term_eq_b a b ≡ true → a ≡ b
+unfolding term_eq_b
+term_eq_b_sound (pub_const a) (pub_const b) h = ap pub_const (nat_beq_sound a b h)
+term_eq_b_sound (secret a) (secret b) h = ap secret (key_eq_b_sound a b h)
+term_eq_b_sound (dh_pk a) (dh_pk b) h = ap dh_pk (key_eq_b_sound a b h)
+term_eq_b_sound (dh_sec a1 a2) (dh_sec b1 b2) h =
+  λ i. dh_sec (key_eq_b_sound a1 b1 (band_fst h) i) (key_eq_b_sound a2 b2 (band_snd h) i)
+term_eq_b_sound no_opk no_opk _ = refl
+term_eq_b_sound (some_opk a) (some_opk b) h = ap some_opk (term_eq_b_sound a b h)
+term_eq_b_sound (kem_pk a) (kem_pk b) h = ap kem_pk (key_eq_b_sound a b h)
+term_eq_b_sound (kem_ct a1 a2) (kem_ct b1 b2) h =
+  λ i. kem_ct (key_eq_b_sound a1 b1 (band_fst h) i) (key_eq_b_sound a2 b2 (band_snd h) i)
+term_eq_b_sound (kem_ss a1 a2) (kem_ss b1 b2) h =
+  λ i. kem_ss (key_eq_b_sound a1 b1 (band_fst h) i) (key_eq_b_sound a2 b2 (band_snd h) i)
+term_eq_b_sound (sig_pk a) (sig_pk b) h = ap sig_pk (key_eq_b_sound a b h)
+term_eq_b_sound (sig a m1) (sig b m2) h =
+  λ i. sig (key_eq_b_sound a b (band_fst h) i) (term_eq_b_sound m1 m2 (band_snd h) i)
+term_eq_b_sound (kdf_pqxdh_rk a1 a2 a3 a4 a5) (kdf_pqxdh_rk b1 b2 b3 b4 b5) h =
+  let p1 = term_eq_b_sound a1 b1 (band_fst h) in
+  let h1 = band_snd h in
+  let p2 = term_eq_b_sound a2 b2 (band_fst h1) in
+  let h2 = band_snd h1 in
+  let p3 = term_eq_b_sound a3 b3 (band_fst h2) in
+  let h3 = band_snd h2 in
+  let p4 = term_eq_b_sound a4 b4 (band_fst h3) in
+  let p5 = term_eq_b_sound a5 b5 (band_snd h3) in
+  λ i. kdf_pqxdh_rk (p1 i) (p2 i) (p3 i) (p4 i) (p5 i)
+term_eq_b_sound (kdf_pqxdh_ck a1 a2 a3 a4 a5) (kdf_pqxdh_ck b1 b2 b3 b4 b5) h =
+  let p1 = term_eq_b_sound a1 b1 (band_fst h) in
+  let h1 = band_snd h in
+  let p2 = term_eq_b_sound a2 b2 (band_fst h1) in
+  let h2 = band_snd h1 in
+  let p3 = term_eq_b_sound a3 b3 (band_fst h2) in
+  let h3 = band_snd h2 in
+  let p4 = term_eq_b_sound a4 b4 (band_fst h3) in
+  let p5 = term_eq_b_sound a5 b5 (band_snd h3) in
+  λ i. kdf_pqxdh_ck (p1 i) (p2 i) (p3 i) (p4 i) (p5 i)
+term_eq_b_sound (kdf_pqxdh_pqr a1 a2 a3 a4 a5) (kdf_pqxdh_pqr b1 b2 b3 b4 b5) h =
+  let p1 = term_eq_b_sound a1 b1 (band_fst h) in
+  let h1 = band_snd h in
+  let p2 = term_eq_b_sound a2 b2 (band_fst h1) in
+  let h2 = band_snd h1 in
+  let p3 = term_eq_b_sound a3 b3 (band_fst h2) in
+  let h3 = band_snd h2 in
+  let p4 = term_eq_b_sound a4 b4 (band_fst h3) in
+  let p5 = term_eq_b_sound a5 b5 (band_snd h3) in
+  λ i. kdf_pqxdh_pqr (p1 i) (p2 i) (p3 i) (p4 i) (p5 i)
+term_eq_b_sound (kdf_rk_r r1 d1) (kdf_rk_r r2 d2) h =
+  λ i. kdf_rk_r (term_eq_b_sound r1 r2 (band_fst h) i) (term_eq_b_sound d1 d2 (band_snd h) i)
+term_eq_b_sound (kdf_rk_c r1 d1) (kdf_rk_c r2 d2) h =
+  λ i. kdf_rk_c (term_eq_b_sound r1 r2 (band_fst h) i) (term_eq_b_sound d1 d2 (band_snd h) i)
+term_eq_b_sound (kdf_ck_next a) (kdf_ck_next b) h = ap kdf_ck_next (term_eq_b_sound a b h)
+term_eq_b_sound (kdf_ck_mk a) (kdf_ck_mk b) h = ap kdf_ck_mk (term_eq_b_sound a b h)
+term_eq_b_sound (spqr_mix a1 a2) (spqr_mix b1 b2) h =
+  λ i. spqr_mix (term_eq_b_sound a1 b1 (band_fst h) i) (term_eq_b_sound a2 b2 (band_snd h) i)
+term_eq_b_sound (aead_enc k1 p1) (aead_enc k2 p2) h =
+  λ i. aead_enc (term_eq_b_sound k1 k2 (band_fst h) i) (term_eq_b_sound p1 p2 (band_snd h) i)
+term_eq_b_sound _ _ h = elim (false_ne_true h) [ ]
+
+-- ML-KEM-1024 / Kyber-1024 encapsulation and decapsulation.
+abbrev pub kem_encap_ct : Key → Key → Term
+kem_encap_ct sk r = kem_ct sk r
+
+abbrev pub kem_encap_ss : Key → Key → Term
+kem_encap_ss sk r = kem_ss sk r
+
+abbrev pub kem_decap : Key → Term → Option Term
+kem_decap sk (kem_ct pk_sk r) =
+  elim (key_eq_b sk pk_sk) [ true ↦ some (kem_ss sk r) | false ↦ none ]
+kem_decap _ _ = none
+
+pub kem_correct : (sk r : Key) → kem_decap sk (kem_encap_ct sk r) ≡ some (kem_encap_ss sk r)
+kem_correct sk r =
+  ap (λ b. elim b [ true ↦ some (kem_ss sk r) | false ↦ none ]) (key_eq_b_refl sk)
+
+-- FIXED XEdDSA / Ed25519 signature verification: checks BOTH key AND message!
+abbrev pub verify_sig : Key → Term → Term → Bool
+verify_sig pk_sk msg (sig s m) = band (key_eq_b pk_sk s) (term_eq_b msg m)
+verify_sig _ _ _ = false
+
+pub sign_verify_correct : (sk : Key) (msg : Term) → verify_sig sk msg (sig sk msg) ≡ true
+sign_verify_correct sk msg = band_true (key_eq_b_refl sk) (term_eq_b_refl msg)
+
+-- Soundness of signature verification: if `verify_sig pk msg s ≡ true`,
+-- then `s` is literally `sig pk msg` (fixes v1's missing message check!).
+pub sign_verify_sound : (pk : Key) (msg s : Term) →
+  verify_sig pk msg s ≡ true → s ≡ sig pk msg
+sign_verify_sound pk msg (sig k m) h =
+  λ i. sig (sym (key_eq_b_sound pk k (band_fst h)) i) (sym (term_eq_b_sound msg m (band_snd h)) i)
+sign_verify_sound _ _ (pub_const _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (secret _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (dh_pk _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (dh_sec _ _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ no_opk h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (some_opk _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (kem_pk _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (kem_ct _ _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (kem_ss _ _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (sig_pk _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (kdf_pqxdh_rk _ _ _ _ _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (kdf_pqxdh_ck _ _ _ _ _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (kdf_pqxdh_pqr _ _ _ _ _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (kdf_rk_r _ _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (kdf_rk_c _ _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (kdf_ck_next _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (kdf_ck_mk _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (spqr_mix _ _) h = elim (false_ne_true h) [ ]
+sign_verify_sound _ _ (aead_enc _ _) h = elim (false_ne_true h) [ ]
+
 -- AEAD decryption: succeeds iff the key matches the encryption key.
 abbrev pub aead_dec : Term → Term → Option Term
 aead_dec k (aead_enc ek pt) =
@@ -200,13 +506,12 @@ pub record HandshakeKeys : Type 0 where
   pub ck : Term
   pub pqr : Term
 
--- `k` is one of the three handshake blocks of `keys` (mirrors `IsHandshakeBlock`).
 abbrev pub IsHandshakeBlock : HandshakeKeys → Term → Type 0
 IsHandshakeBlock keys k = (k ≡ keys.rk) ⊎ (k ≡ keys.ck) ⊎ (k ≡ keys.pqr)
 
 -- PQXDH initiator key schedule (Alice).
 abbrev pub pqxdh_alice_keys :
-  (ik_a ek_a ik_b spk_b pqpk_b kem_r : KeyId) → Option KeyId → HandshakeKeys
+  (ik_a ek_a ik_b spk_b pqpk_b kem_r : Key) → Option Key → HandshakeKeys
 pqxdh_alice_keys ik_a ek_a ik_b spk_b pqpk_b kem_r opk_b =
   let d1 = dh_pair ik_a spk_b in
   let d2 = dh_pair ek_a ik_b in
@@ -221,7 +526,7 @@ pqxdh_alice_keys ik_a ek_a ik_b spk_b pqpk_b kem_r opk_b =
 
 -- PQXDH responder key schedule (Bob).
 abbrev pub pqxdh_bob_keys :
-  (ik_b spk_b pqpk_b ik_a ek_a kem_r : KeyId) → Option KeyId → HandshakeKeys
+  (ik_b spk_b pqpk_b ik_a ek_a kem_r : Key) → Option Key → HandshakeKeys
 pqxdh_bob_keys ik_b spk_b pqpk_b ik_a ek_a kem_r opk_b =
   let d1 = dh_pair spk_b ik_a in
   let d2 = dh_pair ik_b ek_a in
@@ -234,10 +539,8 @@ pqxdh_bob_keys ik_b spk_b pqpk_b ik_a ek_a kem_r opk_b =
     pqr = kdf_pqxdh_pqr d1 d2 d3 d4 ss;
   }
 
--- Exact constructive proof that Alice and Bob derive identical PQXDH
--- handshake keys `(rk, ck, pqr)` with or without a one-time prekey!
 pub pqxdh_key_agreement :
-  (ik_a ek_a ik_b spk_b pqpk_b kem_r : KeyId) (opk_b : Option KeyId) →
+  (ik_a ek_a ik_b spk_b pqpk_b kem_r : Key) (opk_b : Option Key) →
   pqxdh_alice_keys ik_a ek_a ik_b spk_b pqpk_b kem_r opk_b
   ≡
   pqxdh_bob_keys ik_b spk_b pqpk_b ik_a ek_a kem_r opk_b
